@@ -1,0 +1,16 @@
+[
+{
+  "modid": "intelligentmobs",
+  "name": "Intelligent Mobs",
+  "description": "Adds intelligent mob leaders and soldiers with complex AI, clan systems, and advanced behaviors.",
+  "version": "${version}",
+  "mcversion": "${mcversion}",
+  "url": "",
+  "updateUrl": "",
+  "authorList": ["YourName"],
+  "credits": "",
+  "logoFile": "",
+  "screenshots": [],
+  "dependencies": []
+}
+]
