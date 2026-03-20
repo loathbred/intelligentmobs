@@ -3,6 +3,8 @@ package com.yourname.intelligentmobs.handler;
 import com.yourname.intelligentmobs.entity.EntityGhoul;
 import net.minecraft.entity.EntityLiving;
 import net.minecraft.entity.monster.*;
+import net.minecraft.entity.boss.EntityWither;
+import net.minecraft.entity.monster.EntityIronGolem;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
 import net.minecraftforge.event.entity.living.LivingSpawnEvent;
@@ -22,6 +24,13 @@ public class SpawnEventHandler {
     public void onEntitySpawn(LivingSpawnEvent.CheckSpawn event) {
         // Only handle natural spawns (not spawners or commands)
         if (event.isSpawner()) {
+            return;
+        }
+
+        // Never interfere with player-constructed entities (iron golem, wither, snow golem)
+        if (event.getEntity() instanceof EntityIronGolem
+                || event.getEntity() instanceof EntityWither
+                || event.getEntity() instanceof net.minecraft.entity.monster.EntitySnowman) {
             return;
         }
 

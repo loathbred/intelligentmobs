@@ -7,6 +7,7 @@ import com.yourname.intelligentmobs.util.PathfindingHelper;
 import net.minecraft.entity.ai.EntityAIBase;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
+import java.util.UUID;
 
 /**
  * Low-priority AI task that keeps soldiers within 25 blocks of their leader
@@ -30,10 +31,11 @@ public class EntityAIStayNearLeader extends EntityAIBase {
 
     @Override
     public boolean shouldExecute() {
-        // Captains use their own guard formation AI - skip this task
-        if (soldier.isCaptain()) {
-            return false;
-        }
+        // Captains navigate via EntityAIExecuteLeaderOrder — skip to avoid mutex conflict
+        if (soldier.isCaptain()) return false;
+
+        // Soldiers with a captain follow them via EntityAISoldierFormation — never pathfind to leader
+        if (soldier.getCaptainUUID() != null) return false;
 
         // Only check periodically (every 5 seconds)
         if (checkCooldown > 0) {
@@ -43,8 +45,13 @@ public class EntityAIStayNearLeader extends EntityAIBase {
 
         checkCooldown = CHECK_INTERVAL;
 
-        // Don't execute if soldier has an attack target or work task
+        // Don't execute if soldier has an attack target
         if (soldier.getAttackTarget() != null) {
+            return false;
+        }
+
+        // Don't execute if soldier has an active work task (prevents tug-of-war with getwood)
+        if (com.yourname.intelligentmobs.task.SingleBlockTask.getTaskForSoldier(soldier.getUniqueID()) != null) {
             return false;
         }
 
@@ -69,8 +76,15 @@ public class EntityAIStayNearLeader extends EntityAIBase {
 
     @Override
     public boolean shouldContinueExecuting() {
+        if (soldier.isCaptain()) return false;
+        if (soldier.getCaptainUUID() != null) return false;
         // Stop if leader is null or soldier has attack target
         if (leader == null || soldier.getAttackTarget() != null) {
+            return false;
+        }
+
+        // Stop if a work task was assigned
+        if (com.yourname.intelligentmobs.task.SingleBlockTask.getTaskForSoldier(soldier.getUniqueID()) != null) {
             return false;
         }
 
@@ -121,10 +135,9 @@ public class EntityAIStayNearLeader extends EntityAIBase {
     }
 
     private EntityLeaderBase findLeader(Clan clan) {
-        // Create copy to avoid ConcurrentModificationException
-        java.util.List<net.minecraft.entity.Entity> entityList = new java.util.ArrayList<>(world.loadedEntityList);
-        for (net.minecraft.entity.Entity entity : entityList) {
-            if (entity.getUniqueID().equals(clan.getLeaderUUID()) && entity instanceof EntityLeaderBase) {
+        UUID leaderUUID = clan.getLeaderUUID();
+        for (net.minecraft.entity.Entity entity : world.loadedEntityList) {
+            if (entity instanceof EntityLeaderBase && entity.getUniqueID().equals(leaderUUID)) {
                 return (EntityLeaderBase) entity;
             }
         }

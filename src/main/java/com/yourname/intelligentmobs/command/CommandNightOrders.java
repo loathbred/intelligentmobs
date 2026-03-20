@@ -82,8 +82,6 @@ public class CommandNightOrders extends CommandBase {
                 EntitySoldierBase soldier = (EntitySoldierBase) entity;
                 if (clan.getClanName().equals(soldier.getClanName())) {
                     soldier.setHordeMode(enable);
-                    soldier.setAvoidClumping(enable);
-                    soldier.setGuardLeaderFormation(enable);
                     soldier.setPathfindThroughWater(!enable); // Disable water pathfinding at night
                 }
             } else if (entity instanceof EntityLeaderBase) {

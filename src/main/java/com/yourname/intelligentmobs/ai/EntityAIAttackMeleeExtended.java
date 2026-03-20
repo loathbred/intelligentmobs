@@ -90,6 +90,7 @@ public class EntityAIAttackMeleeExtended extends EntityAIBase {
     @Override
     public void updateTask() {
         EntityLivingBase target = this.attacker.getAttackTarget();
+        if (target == null) return; // concurrent AI (e.g. EntityAIRetreat) may clear target mid-tick
         this.attacker.getLookHelper().setLookPositionWithEntity(target, 30.0F, 30.0F);
         double distanceSq = this.attacker.getDistanceSq(target.posX, target.getEntityBoundingBox().minY, target.posZ);
         --this.delayCounter;

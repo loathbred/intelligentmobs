@@ -22,7 +22,7 @@ public class EntityAISoldierFormation extends EntityAIBase {
     private BlockPos targetPos;
     private boolean isActive; // Track if formation is being maintained
 
-    private static final int RECHECK_INTERVAL = 40; // Check every 2 seconds
+    private static final int RECHECK_INTERVAL = 20; // Check every 1 second
     private static final double FORMATION_DISTANCE = 3.0D; // Stay within 3 blocks
     private static final double MAX_CHASE_DISTANCE = 5.0D; // Max distance to chase from captain
 
@@ -35,13 +35,22 @@ public class EntityAISoldierFormation extends EntityAIBase {
 
     @Override
     public boolean shouldExecute() {
+        // Force-return: captain is too far from the leader squad.
+        // Bypasses the recheck timer and captain-UUID check so it activates at priority 1.
+        if (soldier.isForceReturn()) {
+            BlockPos target = soldier.getForceReturnTarget();
+            if (target == null) return false;
+            targetPos = target;
+            return soldier.getDistanceSq(target.getX(), target.getY(), target.getZ())
+                   > FORMATION_DISTANCE * FORMATION_DISTANCE;
+        }
+
         // Must have a captain assigned
         if (soldier.getCaptainUUID() == null) {
             return false;
         }
 
-        // Only activate during night or when guard mode is active
-        // This allows soldiers to follow leader during daytime non-combat
+        // Disabled while the soldier is executing a work task
         if (!isFormationActive()) {
             return false;
         }
@@ -88,37 +97,29 @@ public class EntityAISoldierFormation extends EntityAIBase {
     }
 
     /**
-     * Check if formation should be active
-     * Only active during night or when guard mode is enabled
+     * Formation is active whenever the soldier is NOT executing a work task.
+     * Soldiers always follow their captain — day, night, combat, explore — unless
+     * they have been individually assigned a SingleBlockTask (getwood, digshaft, etc.).
      */
     private boolean isFormationActive() {
-        // Find leader to check guard mode
-        com.yourname.intelligentmobs.clan.Clan clan = soldier.getClan();
-        if (clan == null) {
-            return false;
-        }
-
-        com.yourname.intelligentmobs.entity.EntityLeaderBase leader = findLeader(clan);
-        if (leader == null) {
-            return false;
-        }
-
-        // Active if guard mode is enabled OR it's night time
-        return leader.isGuardMode() || !soldier.world.isDaytime();
-    }
-
-    private com.yourname.intelligentmobs.entity.EntityLeaderBase findLeader(com.yourname.intelligentmobs.clan.Clan clan) {
-        java.util.List<net.minecraft.entity.Entity> entityList = new java.util.ArrayList<>(soldier.world.loadedEntityList);
-        for (net.minecraft.entity.Entity entity : entityList) {
-            if (entity.getUniqueID().equals(clan.getLeaderUUID()) && entity instanceof com.yourname.intelligentmobs.entity.EntityLeaderBase) {
-                return (com.yourname.intelligentmobs.entity.EntityLeaderBase) entity;
-            }
-        }
-        return null;
+        return com.yourname.intelligentmobs.task.SingleBlockTask
+                   .getTaskForSoldier(soldier.getUniqueID()) == null;
     }
 
     @Override
     public boolean shouldContinueExecuting() {
+        // Force-return path
+        if (soldier.isForceReturn()) {
+            BlockPos target = soldier.getForceReturnTarget();
+            if (target == null) return false;
+            targetPos = target;
+            return soldier.getDistanceSq(target.getX(), target.getY(), target.getZ())
+                   > FORMATION_DISTANCE * FORMATION_DISTANCE;
+        }
+
+        // Stop if a work task was assigned mid-formation
+        if (!isFormationActive()) return false;
+
         EntitySoldierBase captain = soldier.getCaptain();
         if (captain == null) {
             return false;
@@ -158,25 +159,29 @@ public class EntityAISoldierFormation extends EntityAIBase {
 
     @Override
     public void updateTask() {
-        EntitySoldierBase captain = soldier.getCaptain();
-        if (captain == null) {
+        // Force-return path: navigate toward leader squad, look at attack target if any
+        if (soldier.isForceReturn()) {
+            BlockPos target = soldier.getForceReturnTarget();
+            if (target != null) {
+                soldier.getNavigator().tryMoveToXYZ(target.getX(), target.getY(), target.getZ(), 1.0D);
+            }
+            EntityLivingBase attackTarget = soldier.getAttackTarget();
+            if (attackTarget != null) {
+                soldier.getLookHelper().setLookPositionWithEntity(attackTarget, 30.0F, 30.0F);
+            }
             return;
         }
 
+        EntitySoldierBase captain = soldier.getCaptain();
+        if (captain == null) return;
+
         // Update target position to captain's current location
         targetPos = captain.getPosition();
-        double distance = soldier.getDistance(captain);
 
         // Navigate back to captain
-        soldier.getNavigator().tryMoveToXYZ(
-            targetPos.getX(),
-            targetPos.getY(),
-            targetPos.getZ(),
-            1.0D
-        );
+        soldier.getNavigator().tryMoveToXYZ(targetPos.getX(), targetPos.getY(), targetPos.getZ(), 1.0D);
 
         // Keep looking at attack target while returning to formation
-        // This allows soldiers to still see and attack enemies while maintaining formation
         EntityLivingBase attackTarget = soldier.getAttackTarget();
         if (attackTarget != null) {
             soldier.getLookHelper().setLookPositionWithEntity(attackTarget, 30.0F, 30.0F);

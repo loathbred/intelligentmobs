@@ -17,19 +17,18 @@ import net.minecraft.world.WorldServer;
 import java.util.List;
 
 /**
- * AI task that makes soldiers eat food to regenerate health
+ * Passive healing AI for soldiers
+ * - Only activates when NOT in combat (no attack target, no threats nearby)
  * - Eats when health < max health
- * - In combat: only eat if 5+ blocks from nearest threat
- * - Out of combat: eat freely
- * - Consumes food from inventory and heals
+ * - Stands still to eat
+ * - Combat healing is handled by EntityAICombatHeal
  */
 public class EntityAIEatFood extends EntityAIBase {
     private final EntitySoldierBase soldier;
     private final World world;
     private int eatTimer;
     private ItemStack originalHeldItem;
-    private static final int EAT_TIME = 32; // Same as player eating time
-    private static final double COMBAT_SAFE_DISTANCE = 5.0;
+    private static final int EAT_TIME = 30; // 0.5 s eating animation
 
     public EntityAIEatFood(EntitySoldierBase soldier) {
         this.soldier = soldier;
@@ -55,16 +54,11 @@ public class EntityAIEatFood extends EntityAIBase {
             return false;
         }
 
-        // Check if in combat
-        boolean inCombat = soldier.getAttackTarget() != null || isThreatsNearby();
-
-        // If in combat, only eat if 5+ blocks from threats
-        if (inCombat) {
-            double distanceToNearestThreat = getDistanceToNearestThreat();
-            return distanceToNearestThreat >= COMBAT_SAFE_DISTANCE;
+        // PASSIVE ONLY: Don't eat if in combat (combat healing handled by EntityAICombatHeal)
+        if (soldier.getAttackTarget() != null || isThreatsNearby()) {
+            return false;
         }
 
-        // Out of combat, eat freely
         return true;
     }
 
@@ -84,8 +78,9 @@ public class EntityAIEatFood extends EntityAIBase {
         eatTimer = 0;
         soldier.getNavigator().clearPath(); // Stop moving while eating
 
-        // Store original held item
+        // Store original held item and signal to updateMainhandItem to back off
         originalHeldItem = soldier.getHeldItemMainhand().copy();
+        soldier.setEatingDuringRetreat(true);
 
         // Get food item and set it in hand
         Item foodItem = Item.REGISTRY.getObject(new ResourceLocation(soldier.getFoodID()));
@@ -139,13 +134,7 @@ public class EntityAIEatFood extends EntityAIBase {
         // Complete eating after timer
         if (eatTimer >= EAT_TIME) {
             consumeFood();
-            // Restore original held item
-            if (originalHeldItem != null) {
-                soldier.setHeldItem(EnumHand.MAIN_HAND, originalHeldItem);
-                originalHeldItem = null;
-            } else {
-                soldier.setHeldItem(EnumHand.MAIN_HAND, ItemStack.EMPTY);
-            }
+            restoreHand();
             eatTimer = 0;
         }
     }
@@ -153,11 +142,16 @@ public class EntityAIEatFood extends EntityAIBase {
     @Override
     public void resetTask() {
         eatTimer = 0;
+        restoreHand();
+    }
 
-        // Restore original held item if interrupted
+    private void restoreHand() {
+        soldier.setEatingDuringRetreat(false);
         if (originalHeldItem != null) {
             soldier.setHeldItem(EnumHand.MAIN_HAND, originalHeldItem);
             originalHeldItem = null;
+        } else {
+            soldier.setHeldItem(EnumHand.MAIN_HAND, ItemStack.EMPTY);
         }
     }
 
@@ -202,24 +196,4 @@ public class EntityAIEatFood extends EntityAIBase {
         return !ghouls.isEmpty();
     }
 
-    private double getDistanceToNearestThreat() {
-        List<EntityGhoul> ghouls = world.getEntitiesWithinAABB(
-            EntityGhoul.class,
-            soldier.getEntityBoundingBox().grow(15.0, 5.0, 15.0)
-        );
-
-        if (ghouls.isEmpty()) {
-            return Double.MAX_VALUE;
-        }
-
-        double minDistance = Double.MAX_VALUE;
-        for (EntityGhoul ghoul : ghouls) {
-            double distance = soldier.getDistance(ghoul);
-            if (distance < minDistance) {
-                minDistance = distance;
-            }
-        }
-
-        return minDistance;
-    }
 }

@@ -10,4 +10,10 @@ public class CommonProxy {
     
     public void init(FMLInitializationEvent event) {
     }
+
+    /** Called on the client thread when a PacketParryState arrives. No-op on the server. */
+    public void handleParryState(boolean active) {}
+
+    /** Called on the client thread when a PacketSetAttackTicker arrives. No-op on the server. */
+    public void handleSetAttackTicker(int ticker) {}
 }

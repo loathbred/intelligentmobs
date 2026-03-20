@@ -73,14 +73,6 @@ public class CommandSoldierSettings extends CommandBase {
                             soldier.setHordeMode(value);
                             updatedCount++;
                             break;
-                        case "avoidclumping":
-                            soldier.setAvoidClumping(value);
-                            updatedCount++;
-                            break;
-                        case "guardformation":
-                            soldier.setGuardLeaderFormation(value);
-                            updatedCount++;
-                            break;
                         case "pathfindwater":
                             soldier.setPathfindThroughWater(value);
                             updatedCount++;

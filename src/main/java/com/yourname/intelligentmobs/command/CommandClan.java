@@ -111,7 +111,10 @@ public class CommandClan extends CommandBase {
         ));
         sender.sendMessage(new TextComponentString(
             TextFormatting.GRAY + "  Iron: " + TextFormatting.YELLOW + clan.getResource(Clan.RESOURCE_IRON) +
-            TextFormatting.GRAY + " | Gold: " + TextFormatting.YELLOW + clan.getResource(Clan.RESOURCE_GOLD)
+            TextFormatting.GRAY + " | Gold: " + TextFormatting.YELLOW + clan.getResource(Clan.RESOURCE_GOLD) +
+            TextFormatting.GRAY + " | Bone: " + TextFormatting.YELLOW + clan.getResource(Clan.RESOURCE_BONE) +
+            TextFormatting.GRAY + " | Flesh: " + TextFormatting.YELLOW + clan.getResource(Clan.RESOURCE_ROTTEN_FLESH) +
+            TextFormatting.GRAY + " | Herbs: " + TextFormatting.YELLOW + clan.getResource(Clan.RESOURCE_HERBS)
         ));
 
         sender.sendMessage(new TextComponentString(TextFormatting.WHITE + "Player Affinity: " +

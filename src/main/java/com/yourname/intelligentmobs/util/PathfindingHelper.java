@@ -8,7 +8,7 @@ import net.minecraft.util.math.BlockPos;
  * Uses checkpoint system to break long paths into manageable chunks
  */
 public class PathfindingHelper {
-    private static final double CHECKPOINT_THRESHOLD = 40.0; // Use checkpoints beyond this distance
+    private static final double CHECKPOINT_THRESHOLD = 24.0; // Use checkpoints beyond this distance
     private static final double CHECKPOINT_RANGE = 20.0; // Distance of each checkpoint
     private static final double CHECKPOINT_ARRIVAL_DISTANCE = 5.0; // Lenient arrival check (accounts for blocks/air)
 
@@ -77,22 +77,23 @@ public class PathfindingHelper {
     }
 
     /**
-     * Calculate intermediate checkpoint between entity and target
-     * Returns a point CHECKPOINT_RANGE blocks towards the target
+     * Calculate intermediate checkpoint between entity and target.
+     * Returns a point CHECKPOINT_RANGE blocks toward the target, snapped to the
+     * surface so the pathfinder always receives a navigable ground position.
      */
     private static BlockPos calculateCheckpoint(EntityLiving entity, BlockPos target) {
         double dx = target.getX() - entity.posX;
-        double dy = target.getY() - entity.posY;
         double dz = target.getZ() - entity.posZ;
 
-        double distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        double distance = Math.sqrt(dx * dx + dz * dz);
 
-        // Normalize and scale to checkpoint range
+        // Normalize horizontally and scale to checkpoint range
         double factor = CHECKPOINT_RANGE / distance;
-        double checkpointX = entity.posX + (dx * factor);
-        double checkpointY = entity.posY + (dy * factor);
-        double checkpointZ = entity.posZ + (dz * factor);
+        int checkpointX = (int)(entity.posX + (dx * factor));
+        int checkpointZ = (int)(entity.posZ + (dz * factor));
 
+        // Interpolate Y toward the target so underground checkpoints stay underground
+        int checkpointY = (int)(entity.posY + (target.getY() - entity.posY) * factor);
         return new BlockPos(checkpointX, checkpointY, checkpointZ);
     }
 

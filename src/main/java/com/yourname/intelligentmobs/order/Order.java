@@ -1,6 +1,9 @@
 package com.yourname.intelligentmobs.order;
 
 import com.yourname.intelligentmobs.clan.Clan;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.util.text.TextComponentString;
+import net.minecraft.util.text.TextFormatting;
 import net.minecraft.world.World;
 
 import java.util.ArrayList;
@@ -90,5 +93,31 @@ public abstract class Order {
      */
     public boolean isAssignedToSoldier(UUID soldierUUID) {
         return assignedSoldiers.contains(soldierUUID);
+    }
+
+    /**
+     * Broadcast a chat message near the leader to all players within 64 blocks.
+     * Call this from initializeOrder() once the order is successfully started.
+     */
+    protected void announce(World world, String message, TextFormatting color) {
+        // Find leader entity for proximity check
+        net.minecraft.entity.Entity leaderEntity = null;
+        for (net.minecraft.entity.Entity entity : world.loadedEntityList) {
+            if (entity.getUniqueID().equals(clan.getLeaderUUID())) {
+                leaderEntity = entity;
+                break;
+            }
+        }
+
+        String fullMessage = color + "[" + clan.getClanName() + " Leader]: "
+            + TextFormatting.WHITE + message;
+        TextComponentString text = new TextComponentString(fullMessage);
+
+        final net.minecraft.entity.Entity finalLeader = leaderEntity;
+        for (EntityPlayer player : world.playerEntities) {
+            if (finalLeader == null || player.getDistance(finalLeader) <= 64.0) {
+                player.sendMessage(text);
+            }
+        }
     }
 }

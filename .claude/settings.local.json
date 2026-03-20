@@ -6,7 +6,17 @@
       "Bash(./gradlew.bat build:*)",
       "Bash(.gradlew.bat build:*)",
       "Bash(cmd /c:*)",
-      "Bash(grep:*)"
+      "Bash(grep:*)",
+      "Bash(gradlew build:*)",
+      "Bash(powershell -Command \"Set-Location ''c:\\\\Users\\\\alice\\\\Documents\\\\Racewars\\\\forge-1.12.2-14.23.5.2768-mdk''; .\\\\gradlew.bat build 2>&1\")",
+      "Bash(find c:UsersaliceDocumentsRacewarsforge-1.12.2-14.23.5.2768-mdk -name *.jar -path */forgeSrc*)",
+      "Bash(./gradlew dependencies:*)",
+      "Bash(./gradlew classes:*)",
+      "Bash(./gradlew runClient)",
+      "Bash(find ~/.gradle -name forgeSrc*.jar)",
+      "Read(//c/tmp/**)",
+      "Bash(jar xf:*)",
+      "Bash(head -5 grep \"ticksSinceLastSwing\\\\|184617\" /c/Users/alice/.gradle/caches/minecraft/de/oceanlabs/mcp/mcp_stable/39/fields.csv)"
     ]
   }
 }

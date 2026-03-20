@@ -15,19 +15,18 @@ import net.minecraft.world.WorldServer;
 import java.util.List;
 
 /**
- * AI task that makes leaders eat food to regenerate health
+ * Passive healing AI for leaders
+ * - Only activates when NOT in combat (no attack target, no threats nearby)
  * - Eats when health < max health
- * - In combat: only eat if 5+ blocks from nearest threat
- * - Out of combat: eat freely
- * - Consumes food from inventory and heals
+ * - Stands still to eat
+ * - Combat healing is handled by EntityAICombatHealLeader
  */
 public class EntityAIEatFoodLeader extends EntityAIBase {
     private final EntityLeaderBase leader;
     private final World world;
     private int eatTimer;
     private ItemStack originalHeldItem;
-    private static final int EAT_TIME = 32; // Same as player eating time
-    private static final double COMBAT_SAFE_DISTANCE = 5.0;
+    private static final int EAT_TIME = 10; // 0.5 s eating animation
 
     public EntityAIEatFoodLeader(EntityLeaderBase leader) {
         this.leader = leader;
@@ -53,28 +52,23 @@ public class EntityAIEatFoodLeader extends EntityAIBase {
             return false;
         }
 
-        // Check if in combat
-        boolean inCombat = leader.getAttackTarget() != null || isThreatsNearby();
-
-        // If in combat, only eat if 5+ blocks from threats
-        if (inCombat) {
-            double distanceToNearestThreat = getDistanceToNearestThreat();
-            return distanceToNearestThreat >= COMBAT_SAFE_DISTANCE;
+        // PASSIVE ONLY: Don't eat if in combat (combat healing handled by EntityAICombatHealLeader)
+        if (leader.getAttackTarget() != null || isThreatsNearby()) {
+            return false;
         }
 
-        // Out of combat, eat freely
         return true;
     }
 
     @Override
     public boolean shouldContinueExecuting() {
-        // Continue eating if timer not finished
-        if (eatTimer > 0 && eatTimer < EAT_TIME) {
-            return true;
+        // Stop immediately if attacked or threatened
+        if (leader.getAttackTarget() != null || isThreatsNearby()) {
+            return false;
         }
 
-        // Don't continue if at full health or no food
-        return false;
+        // Continue eating if timer not finished
+        return eatTimer > 0 && eatTimer < EAT_TIME;
     }
 
     @Override
@@ -82,8 +76,9 @@ public class EntityAIEatFoodLeader extends EntityAIBase {
         eatTimer = 0;
         leader.getNavigator().clearPath(); // Stop moving while eating
 
-        // Store original held item
+        // Store original held item and signal to updateMainhandItem to back off
         originalHeldItem = leader.getHeldItemMainhand().copy();
+        leader.setEatingDuringRetreat(true);
 
         // Get food item and set it in hand
         Item foodItem = Item.REGISTRY.getObject(new ResourceLocation(leader.getFoodID()));
@@ -137,13 +132,7 @@ public class EntityAIEatFoodLeader extends EntityAIBase {
         // Complete eating after timer
         if (eatTimer >= EAT_TIME) {
             consumeFood();
-            // Restore original held item
-            if (originalHeldItem != null) {
-                leader.setHeldItem(EnumHand.MAIN_HAND, originalHeldItem);
-                originalHeldItem = null;
-            } else {
-                leader.setHeldItem(EnumHand.MAIN_HAND, ItemStack.EMPTY);
-            }
+            restoreHand();
             eatTimer = 0;
         }
     }
@@ -151,11 +140,16 @@ public class EntityAIEatFoodLeader extends EntityAIBase {
     @Override
     public void resetTask() {
         eatTimer = 0;
+        restoreHand();
+    }
 
-        // Restore original held item if interrupted
+    private void restoreHand() {
+        leader.setEatingDuringRetreat(false);
         if (originalHeldItem != null) {
             leader.setHeldItem(EnumHand.MAIN_HAND, originalHeldItem);
             originalHeldItem = null;
+        } else {
+            leader.setHeldItem(EnumHand.MAIN_HAND, ItemStack.EMPTY);
         }
     }
 
@@ -200,24 +194,4 @@ public class EntityAIEatFoodLeader extends EntityAIBase {
         return !ghouls.isEmpty();
     }
 
-    private double getDistanceToNearestThreat() {
-        List<EntityGhoul> ghouls = world.getEntitiesWithinAABB(
-            EntityGhoul.class,
-            leader.getEntityBoundingBox().grow(15.0, 5.0, 15.0)
-        );
-
-        if (ghouls.isEmpty()) {
-            return Double.MAX_VALUE;
-        }
-
-        double minDistance = Double.MAX_VALUE;
-        for (EntityGhoul ghoul : ghouls) {
-            double distance = leader.getDistance(ghoul);
-            if (distance < minDistance) {
-                minDistance = distance;
-            }
-        }
-
-        return minDistance;
-    }
 }

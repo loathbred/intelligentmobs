@@ -7,31 +7,43 @@ import com.yourname.intelligentmobs.entity.EntitySoldierBase;
 import com.yourname.intelligentmobs.task.SingleBlockTask;
 import net.minecraft.block.BlockLog;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.init.Blocks;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.text.TextComponentString;
+import net.minecraft.util.text.TextFormatting;
 import net.minecraft.world.World;
 
 import java.util.*;
 
 /**
- * Complex order: Find and chop trees in a 50x50 radius around leader
+ * Order: Find and chop trees in a 20-block radius around leader
  * - Groups adjacent logs into trees
- * - Groups trees into clumps by distance
- * - Assigns soldiers efficiently
+ * - Assigns trees to soldiers evenly (round-robin)
  * - Breaks trees ground-up
  * - Adds wood resource (+4 per log)
  */
 public class GetWoodOrder extends Order {
-    private static final int SEARCH_RADIUS = 25; // 50x50 area
-    private static final int CLUMP_DISTANCE = 10; // Trees within 10 blocks = same clump
+    private static final int SEARCH_RADIUS = 20; // 40x40 area
 
     private Map<UUID, List<BlockPos>> soldierAssignments; // Soldier -> list of log positions
     private Map<UUID, Integer> soldierProgress; // Soldier -> current log index
     private Map<UUID, Integer> soldierStuckTimer; // Soldier -> ticks stuck on current log
     private Map<UUID, BlockPos> soldierLastPosition; // Soldier -> last known position
+    private Map<BlockPos, Integer> logToTreeIndex; // Log -> tree index at scan time
     private boolean initialized = false;
 
-    private static final int STUCK_CHECK_THRESHOLD = 60; // 3 seconds (60 ticks)
+    // Static map for stuck detection to communicate failed log positions
+    private static final Map<UUID, BlockPos> failedLogPositions = new HashMap<>();
+
+    private static final int STUCK_CHECK_THRESHOLD = 120; // 6 seconds (120 ticks)
+
+    /**
+     * Called by EntitySoldierBase stuck detection when a soldier gives up on a tree log
+     */
+    public static void markLogFailed(UUID soldierUUID, BlockPos failedPos) {
+        failedLogPositions.put(soldierUUID, failedPos);
+    }
 
     public GetWoodOrder(String orderID, Clan clan, int allottedSoldiers) {
         super(orderID, clan, allottedSoldiers, Order.PRIORITY_NORMAL);
@@ -39,6 +51,7 @@ public class GetWoodOrder extends Order {
         this.soldierProgress = new HashMap<>();
         this.soldierStuckTimer = new HashMap<>();
         this.soldierLastPosition = new HashMap<>();
+        this.logToTreeIndex = new HashMap<>();
     }
 
     @Override
@@ -63,24 +76,9 @@ public class GetWoodOrder extends Order {
 
         // Step 2: Group adjacent logs into trees
         List<List<BlockPos>> trees = groupLogsIntoTrees(allLogs, world);
-        IntelligentMobsMod.logger.info("GetWoodOrder: Found " + trees.size() + " trees:");
-        for (int i = 0; i < trees.size(); i++) {
-            List<BlockPos> tree = trees.get(i);
-            BlockPos basePos = tree.get(0); // Bottom log
-            IntelligentMobsMod.logger.info("  Tree " + i + ": " + tree.size() + " logs at " + basePos);
-        }
+        IntelligentMobsMod.logger.info("GetWoodOrder: Found " + trees.size() + " trees");
 
-        // Step 3: Group trees into clumps by distance
-        List<List<List<BlockPos>>> clumps = groupTreesIntoClumps(trees);
-        IntelligentMobsMod.logger.info("GetWoodOrder: Grouped into " + clumps.size() + " clumps:");
-        for (int i = 0; i < clumps.size(); i++) {
-            List<List<BlockPos>> clump = clumps.get(i);
-            int totalLogs = clump.stream().mapToInt(List::size).sum();
-            BlockPos clumpCenter = clump.get(0).get(0);
-            IntelligentMobsMod.logger.info("  Clump " + i + ": " + clump.size() + " trees, " + totalLogs + " logs, center: " + clumpCenter);
-        }
-
-        // Step 4: Get available soldiers
+        // Step 3: Get available soldiers
         List<EntitySoldierBase> availableSoldiers = getAvailableSoldiers(world);
         if (availableSoldiers.size() > allottedSoldiers) {
             availableSoldiers = availableSoldiers.subList(0, allottedSoldiers);
@@ -92,15 +90,19 @@ public class GetWoodOrder extends Order {
             return;
         }
 
-        // Step 5: Assign soldiers to clumps
-        assignSoldiersToClumps(availableSoldiers, clumps, world);
+        // Step 4: Assign trees to soldiers evenly
+        assignSoldiersToTrees(availableSoldiers, trees);
 
         initialized = true;
         IntelligentMobsMod.logger.info(
             "GetWoodOrder initialized: " + allLogs.size() + " logs, " +
-            trees.size() + " trees, " + clumps.size() + " clumps, " +
-            availableSoldiers.size() + " soldiers"
+            trees.size() + " trees, " + availableSoldiers.size() + " soldiers"
         );
+
+        announce(world,
+            availableSoldiers.size() + " soldier" + (availableSoldiers.size() == 1 ? "" : "s") +
+            " sent to harvest " + trees.size() + " tree" + (trees.size() == 1 ? "" : "s") + ".",
+            net.minecraft.util.text.TextFormatting.GREEN);
     }
 
     @Override
@@ -117,7 +119,14 @@ public class GetWoodOrder extends Order {
             int currentIndex = soldierProgress.getOrDefault(soldierUUID, 0);
 
             if (currentIndex >= assignedLogs.size()) {
-                // This soldier is done, give return order
+                // This soldier's list is fully queued — done only when task finishes
+                SingleBlockTask activeTask = SingleBlockTask.getTaskForSoldier(soldierUUID);
+                if (activeTask != null && !activeTask.isCompleted()) {
+                    allComplete = false;
+                    // Stuck check for queued soldiers
+                    EntitySoldierBase qSoldier = findSoldier(world, soldierUUID);
+                    if (qSoldier != null) checkStuckAndAbandon(qSoldier, soldierUUID, world);
+                }
                 continue;
             }
 
@@ -129,58 +138,53 @@ public class GetWoodOrder extends Order {
                 continue;
             }
 
-            // Check if soldier has a current task
+            // Check if soldier already has an active task (queue is running)
             SingleBlockTask currentTask = SingleBlockTask.getTaskForSoldier(soldierUUID);
             if (currentTask != null && !currentTask.isCompleted()) {
-                // Check if soldier is stuck (for tree-specific stuck detection)
-                checkAndHandleTreeStuck(soldier, soldierUUID, assignedLogs, currentIndex, world);
-                // Still working on current task
+                checkStuckAndAbandon(soldier, soldierUUID, world);
                 continue;
             }
 
-            // Assign next log
-            if (currentIndex < assignedLogs.size()) {
-                BlockPos logPos = assignedLogs.get(currentIndex);
+            // Queue all remaining valid logs into a single task, starting from currentIndex
+            BlockPos firstLog = null;
+            SingleBlockTask queuedTask = null;
 
-                // Check if log still exists
+            for (int i = currentIndex; i < assignedLogs.size(); i++) {
+                BlockPos logPos = assignedLogs.get(i);
+
                 if (!(world.getBlockState(logPos).getBlock() instanceof BlockLog)) {
-                    // Log already broken or doesn't exist, move to next
-                    soldierProgress.put(soldierUUID, currentIndex + 1);
-                    continue;
+                    continue; // Already broken, skip
                 }
 
-                // Check if soldier can reach it (not directly under but out of range)
-                if (!canSoldierReachLog(soldier, logPos)) {
-                    IntelligentMobsMod.logger.info(
-                        "Soldier " + soldier.getSoldierID() + " can't reach log at " + logPos + ", skipping"
+                if (firstLog == null) {
+                    // First valid log — becomes the primary task position
+                    firstLog = logPos;
+                    queuedTask = new SingleBlockTask(
+                        logPos,
+                        null, // validateBlock handles type check for TASK_TYPE_TREE
+                        Blocks.AIR,
+                        false, 0, 0,
+                        Clan.RESOURCE_WOOD, 4,
+                        SingleBlockTask.TASK_TYPE_TREE
                     );
-                    soldierProgress.put(soldierUUID, currentIndex + 1);
-                    continue;
+                } else {
+                    // Remaining logs queued inside the task
+                    queuedTask.queueBlock(logPos);
                 }
+            }
 
-                // Create task to break this log (marked as TREE task)
-                SingleBlockTask task = new SingleBlockTask(
-                    logPos,
-                    world.getBlockState(logPos).getBlock(), // Expected: wood
-                    Blocks.AIR, // Target: air (break it)
-                    false, 0, 0, // No alert
-                    Clan.RESOURCE_WOOD, 4, // Add 4 wood resource
-                    SingleBlockTask.TASK_TYPE_TREE // Tree task type
-                );
-                SingleBlockTask.assignTask(soldierUUID, task);
-
-                soldierProgress.put(soldierUUID, currentIndex + 1);
-
-                // Reset stuck timer for new task
+            if (queuedTask != null) {
+                SingleBlockTask.assignTask(soldierUUID, queuedTask);
+                soldierProgress.put(soldierUUID, assignedLogs.size()); // All logs handed to queue
                 soldierStuckTimer.put(soldierUUID, 0);
                 soldierLastPosition.put(soldierUUID, soldier.getPosition());
-
-                // Log task assignment
                 IntelligentMobsMod.logger.info(
-                    "Soldier " + soldier.getSoldierID() + " assigned log " + (currentIndex + 1) + "/" +
-                    assignedLogs.size() + " at " + logPos + " (distance: " +
-                    String.format("%.1f", soldier.getDistanceSq(logPos)) + ")"
+                    "Soldier " + soldier.getSoldierID() + " assigned all remaining logs as queue (" +
+                    (assignedLogs.size() - currentIndex) + " blocks starting at " + firstLog + ")"
                 );
+            } else {
+                // All remaining logs already broken or forgotten — soldier has nothing left to do
+                soldierProgress.put(soldierUUID, assignedLogs.size());
             }
         }
 
@@ -268,15 +272,70 @@ public class GetWoodOrder extends Order {
                 // Reset stuck timer
                 soldierStuckTimer.put(soldierUUID, 0);
             } else if (stuckTime >= STUCK_CHECK_THRESHOLD * 2) {
-                // Stuck for 6 seconds but not above tree, skip to next log
+                // Stuck for 12 seconds but not above tree, skip to next log
                 IntelligentMobsMod.logger.info(
-                    "Soldier " + soldier.getSoldierID() + " stuck for 6 seconds, skipping to next log"
+                    "Soldier " + soldier.getSoldierID() + " stuck for 12 seconds, skipping to next log"
                 );
 
                 SingleBlockTask.removeTask(soldierUUID);
                 soldierProgress.put(soldierUUID, currentIndex + 1);
                 soldierStuckTimer.put(soldierUUID, 0);
             }
+        }
+    }
+
+    // updateOrder runs every 20 ticks; threshold of 3 = 60 ticks = 3 seconds
+    private static final int STUCK_CALL_THRESHOLD = 3;
+
+    private void checkStuckAndAbandon(EntitySoldierBase soldier, UUID soldierUUID, World world) {
+        BlockPos pos = soldier.getPosition();
+        BlockPos last = soldierLastPosition.get(soldierUUID);
+
+        // Actively breaking a block is not stuck — reset timer and update position
+        if (soldier.isBreakingBlock()) {
+            soldierStuckTimer.put(soldierUUID, 0);
+            soldierLastPosition.put(soldierUUID, pos);
+            return;
+        }
+
+        if (last != null && pos.equals(last)) {
+            int count = soldierStuckTimer.getOrDefault(soldierUUID, 0) + 1;
+            soldierStuckTimer.put(soldierUUID, count);
+            if (count >= STUCK_CALL_THRESHOLD) {
+                SingleBlockTask.removeTask(soldierUUID);
+                soldierStuckTimer.put(soldierUUID, 0);
+
+                // Find the nearest assigned log to identify which tree to abandon
+                List<BlockPos> logs = soldierAssignments.get(soldierUUID);
+                BlockPos nearestLog = null;
+                double nearestDist = Double.MAX_VALUE;
+                if (logs != null) {
+                    for (BlockPos log : logs) {
+                        double d = soldier.getDistanceSq(log.getX(), log.getY(), log.getZ());
+                        if (d < nearestDist) {
+                            nearestDist = d;
+                            nearestLog = log;
+                        }
+                    }
+                }
+
+                // Remove the whole connected tree from all assignments so no soldier retries it
+                if (nearestLog != null) {
+                    removeTreeFromAllAssignments(nearestLog, world);
+                }
+
+                // Reset progress to 0 so updateOrder re-queues any remaining (non-abandoned) logs
+                soldierProgress.put(soldierUUID, 0);
+
+                String msg = TextFormatting.YELLOW + "[" + soldier.getName() + "] I give up on this tree!";
+                for (EntityPlayer player : world.playerEntities) {
+                    player.sendMessage(new TextComponentString(msg));
+                }
+                IntelligentMobsMod.logger.info("Soldier " + soldier.getSoldierID() + " stuck 3s, abandoning tree near " + nearestLog);
+            }
+        } else {
+            soldierStuckTimer.put(soldierUUID, 0);
+            soldierLastPosition.put(soldierUUID, pos);
         }
     }
 
@@ -291,6 +350,7 @@ public class GetWoodOrder extends Order {
         soldierProgress.clear();
         soldierStuckTimer.clear();
         soldierLastPosition.clear();
+        logToTreeIndex.clear();
         assignedSoldiers.clear();
         completed = true;
         IntelligentMobsMod.logger.info("GetWoodOrder cancelled for " + clan.getClanName());
@@ -299,8 +359,9 @@ public class GetWoodOrder extends Order {
     // Helper methods
 
     private EntityLeaderBase findLeader(World world) {
+        UUID leaderUUID = clan.getLeaderUUID();
         for (Entity entity : world.loadedEntityList) {
-            if (entity.getUniqueID().equals(clan.getLeaderUUID()) && entity instanceof EntityLeaderBase) {
+            if (entity instanceof EntityLeaderBase && entity.getUniqueID().equals(leaderUUID)) {
                 return (EntityLeaderBase) entity;
             }
         }
@@ -309,7 +370,7 @@ public class GetWoodOrder extends Order {
 
     private EntitySoldierBase findSoldier(World world, UUID soldierUUID) {
         for (Entity entity : world.loadedEntityList) {
-            if (entity.getUniqueID().equals(soldierUUID) && entity instanceof EntitySoldierBase) {
+            if (entity instanceof EntitySoldierBase && entity.getUniqueID().equals(soldierUUID)) {
                 return (EntitySoldierBase) entity;
             }
         }
@@ -332,6 +393,7 @@ public class GetWoodOrder extends Order {
     }
 
     private List<List<BlockPos>> groupLogsIntoTrees(List<BlockPos> logs, World world) {
+        Set<BlockPos> logSet = new HashSet<>(logs);
         List<List<BlockPos>> trees = new ArrayList<>();
         Set<BlockPos> processed = new HashSet<>();
 
@@ -349,7 +411,7 @@ public class GetWoodOrder extends Order {
 
                 // Check all 6 adjacent positions
                 for (BlockPos adjacent : getAdjacentPositions(current)) {
-                    if (!processed.contains(adjacent) && logs.contains(adjacent)) {
+                    if (!processed.contains(adjacent) && logSet.contains(adjacent)) {
                         processed.add(adjacent);
                         queue.add(adjacent);
                     }
@@ -364,178 +426,116 @@ public class GetWoodOrder extends Order {
         return trees;
     }
 
+    /**
+     * Get all 26 touching positions (cardinal + diagonal) for tree detection
+     */
     private List<BlockPos> getAdjacentPositions(BlockPos pos) {
         List<BlockPos> adjacent = new ArrayList<>();
-        adjacent.add(pos.up());
-        adjacent.add(pos.down());
-        adjacent.add(pos.north());
-        adjacent.add(pos.south());
-        adjacent.add(pos.east());
-        adjacent.add(pos.west());
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    if (dx == 0 && dy == 0 && dz == 0) continue;
+                    adjacent.add(pos.add(dx, dy, dz));
+                }
+            }
+        }
         return adjacent;
     }
 
-    private List<List<List<BlockPos>>> groupTreesIntoClumps(List<List<BlockPos>> trees) {
-        List<List<List<BlockPos>>> clumps = new ArrayList<>();
-        Set<Integer> processed = new HashSet<>();
-
-        for (int i = 0; i < trees.size(); i++) {
-            if (processed.contains(i)) continue;
-
-            List<List<BlockPos>> clump = new ArrayList<>();
-            Queue<Integer> queue = new LinkedList<>();
-            queue.add(i);
-            processed.add(i);
-
-            while (!queue.isEmpty()) {
-                int currentIdx = queue.poll();
-                clump.add(trees.get(currentIdx));
-
-                // Find nearby trees
-                BlockPos currentPos = trees.get(currentIdx).get(0);
-                for (int j = 0; j < trees.size(); j++) {
-                    if (processed.contains(j)) continue;
-
-                    BlockPos otherPos = trees.get(j).get(0);
-                    double distance = currentPos.getDistance(otherPos.getX(), otherPos.getY(), otherPos.getZ());
-
-                    if (distance <= CLUMP_DISTANCE) {
-                        processed.add(j);
-                        queue.add(j);
-                    }
+    /**
+     * BFS from a failed log to find all connected logs, then remove them
+     * from every soldier's assignment list. Adjusts progress indices so
+     * soldiers don't skip over their next valid log.
+     */
+    private int removeTreeFromAllAssignments(BlockPos failedPos, World world) {
+        // Use the pre-built index to find all logs that originally belonged to this tree.
+        // This works even when some logs have already been broken (no longer BlockLog in world),
+        // which would break a live world-BFS and leave upper logs stranded in assignments.
+        Integer treeIdx = logToTreeIndex.get(failedPos);
+        Set<BlockPos> treeLogPositions = new HashSet<>();
+        if (treeIdx != null) {
+            for (Map.Entry<BlockPos, Integer> entry : logToTreeIndex.entrySet()) {
+                if (entry.getValue().equals(treeIdx)) {
+                    treeLogPositions.add(entry.getKey());
                 }
             }
-
-            clumps.add(clump);
+        } else {
+            // Fallback for any log not in the index (shouldn't happen in normal flow)
+            treeLogPositions.add(failedPos);
         }
 
-        return clumps;
+        int totalRemoved = 0;
+
+        // Remove these positions from every soldier's assignment list
+        for (Map.Entry<UUID, List<BlockPos>> entry : soldierAssignments.entrySet()) {
+            UUID sid = entry.getKey();
+            List<BlockPos> logs = entry.getValue();
+            int progress = soldierProgress.getOrDefault(sid, 0);
+
+            // Count how many removed logs are before the current progress index
+            int removedBeforeProgress = 0;
+            Iterator<BlockPos> it = logs.iterator();
+            int idx = 0;
+            while (it.hasNext()) {
+                BlockPos pos = it.next();
+                if (treeLogPositions.contains(pos)) {
+                    if (idx < progress) {
+                        removedBeforeProgress++;
+                    }
+                    it.remove();
+                    totalRemoved++;
+                }
+                idx++;
+            }
+
+            // Adjust progress index to account for removed entries before it
+            soldierProgress.put(sid, progress - removedBeforeProgress);
+        }
+
+        return totalRemoved;
     }
 
     private List<EntitySoldierBase> getAvailableSoldiers(World world) {
+        Set<UUID> soldierUUIDs = new HashSet<>(clan.getSoldiers());
         List<EntitySoldierBase> soldiers = new ArrayList<>();
-        for (UUID soldierUUID : clan.getSoldiers()) {
-            for (Entity entity : world.loadedEntityList) {
-                if (entity.getUniqueID().equals(soldierUUID) && entity instanceof EntitySoldierBase) {
-                    soldiers.add((EntitySoldierBase) entity);
-                    break;
-                }
+        for (Entity entity : world.loadedEntityList) {
+            if (entity instanceof EntitySoldierBase && soldierUUIDs.contains(entity.getUniqueID())) {
+                soldiers.add((EntitySoldierBase) entity);
             }
         }
         return soldiers;
     }
 
-    private void assignSoldiersToClumps(List<EntitySoldierBase> soldiers, List<List<List<BlockPos>>> clumps, World world) {
-        // Sort clumps by work (most logs first)
-        clumps.sort((c1, c2) -> {
-            int work1 = c1.stream().mapToInt(List::size).sum();
-            int work2 = c2.stream().mapToInt(List::size).sum();
-            return Integer.compare(work2, work1);
-        });
+    private void assignSoldiersToTrees(List<EntitySoldierBase> soldiers, List<List<BlockPos>> trees) {
+        // Build one log list per soldier via round-robin tree distribution
+        List<List<BlockPos>> soldierLogs = new ArrayList<>();
+        for (int i = 0; i < soldiers.size(); i++) soldierLogs.add(new ArrayList<>());
 
-        int[] soldiersPerClump = new int[clumps.size()];
-
-        // First pass: assign 1 soldier per clump
-        int soldierIdx = 0;
-        for (int i = 0; i < Math.min(clumps.size(), soldiers.size()); i++) {
-            soldiersPerClump[i] = 1;
-            soldierIdx++;
+        for (int i = 0; i < trees.size(); i++) {
+            // trees are already sorted bottom-up from groupLogsIntoTrees
+            soldierLogs.get(i % soldiers.size()).addAll(trees.get(i));
         }
 
-        // Second pass: distribute remaining soldiers by work
-        while (soldierIdx < soldiers.size()) {
-            // Find clump with most work per soldier
-            int bestClump = -1;
-            double maxWorkRatio = 0;
-
-            for (int i = 0; i < clumps.size(); i++) {
-                if (soldiersPerClump[i] == 0) continue;
-                int totalWork = clumps.get(i).stream().mapToInt(List::size).sum();
-                double workRatio = (double) totalWork / soldiersPerClump[i];
-
-                if (workRatio > maxWorkRatio) {
-                    maxWorkRatio = workRatio;
-                    bestClump = i;
-                }
-            }
-
-            if (bestClump >= 0) {
-                soldiersPerClump[bestClump]++;
-            }
-            soldierIdx++;
-        }
-
-        // Track assigned logs to prevent duplicates
-        Set<BlockPos> assignedLogsSet = new HashSet<>();
-
-        // Assign logs to soldiers
-        soldierIdx = 0;
-        for (int clumpIdx = 0; clumpIdx < clumps.size(); clumpIdx++) {
-            List<List<BlockPos>> clump = clumps.get(clumpIdx);
-            int numSoldiers = soldiersPerClump[clumpIdx];
-            if (numSoldiers == 0) continue;
-
-            // Flatten all logs in clump
-            List<BlockPos> allLogs = new ArrayList<>();
-            for (List<BlockPos> tree : clump) {
-                allLogs.addAll(tree); // Already sorted ground-up
-            }
-
-            // Distribute logs among soldiers (ensuring no duplicates)
-            int logsPerSoldier = allLogs.size() / numSoldiers;
-            int remainder = allLogs.size() % numSoldiers;
-
-            int logIdx = 0;
-            for (int s = 0; s < numSoldiers && soldierIdx < soldiers.size(); s++, soldierIdx++) {
-                EntitySoldierBase soldier = soldiers.get(soldierIdx);
-                int logsForThisSoldier = logsPerSoldier + (s < remainder ? 1 : 0);
-
-                List<BlockPos> assignedLogs = new ArrayList<>();
-                for (int i = 0; i < logsForThisSoldier && logIdx < allLogs.size(); i++, logIdx++) {
-                    BlockPos log = allLogs.get(logIdx);
-                    if (!assignedLogsSet.contains(log)) {
-                        assignedLogs.add(log);
-                        assignedLogsSet.add(log); // Mark as assigned
-                    } else {
-                        IntelligentMobsMod.logger.warn("Duplicate log assignment prevented at " + log);
-                    }
-                }
-
-                if (!assignedLogs.isEmpty()) {
-                    soldierAssignments.put(soldier.getUniqueID(), assignedLogs);
-                    soldierProgress.put(soldier.getUniqueID(), 0);
-                    assignedSoldiers.add(soldier.getUniqueID());
-
-                    // Log assignment details
-                    BlockPos firstLog = assignedLogs.get(0);
-                    BlockPos lastLog = assignedLogs.get(assignedLogs.size() - 1);
-                    IntelligentMobsMod.logger.info(
-                        "  Soldier " + soldier.getSoldierID() + " assigned " + assignedLogs.size() +
-                        " logs (from " + firstLog + " to " + lastLog + ")"
-                    );
-                }
+        // Record tree identity for every log — used by stuck detection to remove whole trees
+        for (int treeIdx = 0; treeIdx < trees.size(); treeIdx++) {
+            for (BlockPos log : trees.get(treeIdx)) {
+                logToTreeIndex.put(log, treeIdx);
             }
         }
 
-        // Log final assignment summary
+        for (int i = 0; i < soldiers.size(); i++) {
+            List<BlockPos> logs = soldierLogs.get(i);
+            if (logs.isEmpty()) continue;
+            EntitySoldierBase soldier = soldiers.get(i);
+            soldierAssignments.put(soldier.getUniqueID(), logs);
+            soldierProgress.put(soldier.getUniqueID(), 0);
+            assignedSoldiers.add(soldier.getUniqueID());
+            IntelligentMobsMod.logger.info(
+                "  Soldier " + soldier.getSoldierID() + " assigned " + logs.size() + " logs"
+            );
+        }
+
         IntelligentMobsMod.logger.info("GetWoodOrder: Assignment complete - " + soldierAssignments.size() + " soldiers assigned");
     }
 
-    private boolean canSoldierReachLog(EntitySoldierBase soldier, BlockPos logPos) {
-        BlockPos soldierPos = soldier.getPosition();
-
-        // Check if soldier is directly under the log but out of breaking range
-        // Breaking range is ~4 blocks horizontally
-        double horizontalDist = Math.sqrt(
-            Math.pow(soldierPos.getX() - logPos.getX(), 2) +
-            Math.pow(soldierPos.getZ() - logPos.getZ(), 2)
-        );
-
-        // If soldier is directly below (< 2 blocks horizontal) and log is high up, they can't reach
-        if (horizontalDist < 2 && logPos.getY() - soldierPos.getY() > 5) {
-            return false;
-        }
-
-        return true;
-    }
 }

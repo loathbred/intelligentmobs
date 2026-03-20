@@ -18,6 +18,7 @@ public class Clan {
     public static final int RESOURCE_GOLD = 4;
     public static final int RESOURCE_BONE = 5;
     public static final int RESOURCE_ROTTEN_FLESH = 6;
+    public static final int RESOURCE_HERBS = 7;
     public static final int RESOURCE_ARRAY_SIZE = 10;
 
     private String clanName;
@@ -35,6 +36,8 @@ public class Clan {
     private BlockPos baseLocation;
     private Set<UUID> soldiers;
     private TaskQueue taskQueue;
+    // Scouted locations: keys are "trees", "village", "base" (extensible)
+    private Map<String, BlockPos> locationMemory = new HashMap<>();
 
     public Clan(String clanName, UUID leaderUUID, String race) {
         this.clanName = clanName;
@@ -75,6 +78,9 @@ public class Clan {
     public BlockPos getBaseLocation() { return baseLocation; }
     public Set<UUID> getSoldiers() { return soldiers; }
     public TaskQueue getTaskQueue() { return taskQueue; }
+    public Map<String, BlockPos> getLocationMemoryMap() { return locationMemory; }
+    public BlockPos getLocationMemory(String key) { return locationMemory.get(key); }
+    public void setLocationMemory(String key, BlockPos pos) { locationMemory.put(key, pos); }
 
     public void setResource(int resourceID, int amount) {
         if (resourceID >= 0 && resourceID < RESOURCE_ARRAY_SIZE) {
@@ -157,6 +163,12 @@ public class Clan {
         }
         compound.setTag("Soldiers", soldiersList);
 
+        NBTTagCompound locationTag = new NBTTagCompound();
+        for (Map.Entry<String, BlockPos> entry : locationMemory.entrySet()) {
+            locationTag.setLong(entry.getKey(), entry.getValue().toLong());
+        }
+        compound.setTag("LocationMemory", locationTag);
+
         return compound;
     }
 
@@ -206,6 +218,13 @@ public class Clan {
         for (int i = 0; i < soldiersList.tagCount(); i++) {
             NBTTagCompound soldierTag = soldiersList.getCompoundTagAt(i);
             clan.soldiers.add(soldierTag.getUniqueId("UUID"));
+        }
+
+        if (compound.hasKey("LocationMemory")) {
+            NBTTagCompound locationTag = compound.getCompoundTag("LocationMemory");
+            for (String key : locationTag.getKeySet()) {
+                clan.locationMemory.put(key, BlockPos.fromLong(locationTag.getLong(key)));
+            }
         }
 
         return clan;

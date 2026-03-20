@@ -160,8 +160,8 @@ public class EntityGhoul extends EntityMob {
                 }
             }
 
-            // Apply Wither 3 during day
-            if (!this.isPotionActive(MobEffects.WITHER)) {
+            // Apply Wither 3 only when exposed to sunlight (not underground or indoors)
+            if (this.world.canSeeSky(this.getPosition()) && !this.isPotionActive(MobEffects.WITHER)) {
                 this.addPotionEffect(new PotionEffect(MobEffects.WITHER, 100, 2, false, false)); // Wither 3
             }
         }

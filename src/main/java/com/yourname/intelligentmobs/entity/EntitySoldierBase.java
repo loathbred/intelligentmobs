@@ -1,20 +1,19 @@
 package com.yourname.intelligentmobs.entity;
 
 import com.yourname.intelligentmobs.ai.EntityAIAttackMeleeExtended;
-import com.yourname.intelligentmobs.ai.EntityAIAvoidClumping;
-import com.yourname.intelligentmobs.ai.EntityAICaptainGuardLeader;
+import com.yourname.intelligentmobs.ai.EntityAICombatHeal;
+import com.yourname.intelligentmobs.ai.EntityAIRetreat;
 import com.yourname.intelligentmobs.ai.EntityAIEatFood;
-import com.yourname.intelligentmobs.ai.EntityAIGetOutOfWater;
-import com.yourname.intelligentmobs.ai.EntityAIGuardLeaderFormation;
-import com.yourname.intelligentmobs.ai.EntityAIGuardModeReturn;
-import com.yourname.intelligentmobs.ai.EntityAIHordeAvoidance;
-import com.yourname.intelligentmobs.ai.EntityAIRetreatToLeader;
+import com.yourname.intelligentmobs.ai.EntityAIExecuteLeaderOrder;
+import com.yourname.intelligentmobs.ai.EntityAIPassiveHerbCollect;
+import com.yourname.intelligentmobs.battle.LeaderAction;
 import com.yourname.intelligentmobs.ai.EntityAISoldierFormation;
 import com.yourname.intelligentmobs.ai.EntityAIStayNearLeader;
 import com.yourname.intelligentmobs.ai.EntityAIWanderConditional;
 import com.yourname.intelligentmobs.ai.EntityAIWorkTask;
 import com.yourname.intelligentmobs.clan.Clan;
 import com.yourname.intelligentmobs.handler.ClanManager;
+import com.yourname.intelligentmobs.IntelligentMobsMod;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.SharedMonsterAttributes;
 import net.minecraft.entity.ai.*;
@@ -46,21 +45,41 @@ public abstract class EntitySoldierBase extends EntityMob {
     protected String weapon; // Weapon ID (e.g., "minecraft:wooden_sword")
     protected boolean weaponEnchanted;
     protected int weaponDurability;
+    protected String tool; // Tool ID (e.g., "minecraft:iron_hoe") — drives break-speed bonus
+    protected int toolDurability;
     protected long lastHitWhileEatingTime; // Timestamp when hit while eating (for cooldown)
     protected boolean isEatingDuringRetreat; // Track if currently eating during retreat
     protected boolean isCaptain; // Whether this soldier is a squad captain
     protected boolean hordeMode; // Switch aggro to closest hostile after each hit
-    protected boolean avoidClumping; // Maintain 1-block spacing from other soldiers
-    protected boolean guardLeaderFormation; // Form evenly spaced formation around leader
+    protected boolean weaponDrawn; // Force weapon in hand regardless of attack target
     protected boolean pathfindThroughWater; // Allow pathfinding through water (still escapes if knocked in)
     protected java.util.UUID captainUUID; // Captain this soldier serves (null for captains and soldiers without captain)
     protected java.util.List<java.util.UUID> squadSoldiers; // Soldiers this captain commands (null for non-captains)
+    /** True when this captain has been soft-merged under another captain. They retain command of their own soldiers
+     *  but also follow the effective captain via formation AI (captainUUID is set). */
+    protected boolean isMergedCaptain = false;
+    /** UUIDs of captains that have been soft-merged into this captain's squad. Only populated on effective captains. */
+    protected java.util.List<java.util.UUID> mergedSubCaptains = new java.util.ArrayList<>();
     private static final java.util.UUID WATER_SPEED_MODIFIER_UUID = java.util.UUID.fromString("7f3f4926-ca63-4299-bc53-1c7e1c6e7e8a");
 
-    // Stuck detection (for water edge bobbing and general pathfinding issues)
-    private BlockPos lastPos;
-    private int stuckTicks;
-    private static final int STUCK_TIMEOUT = 40; // 2 seconds - clear path if stuck
+    // Water exit nudge (prevents edge bobbing when exiting water)
+    private boolean wasInWater;
+    private static final double WATER_EXIT_NUDGE_STRENGTH = 0.15D;
+
+    // Block breaking flag (used by EntityAIWorkTask to signal active breaking)
+    private boolean isBreakingBlock;
+
+    // Combat heal trigger — set when damage drops health below 50%, cleared by EntityAICombatHeal
+    private boolean combatHealTriggered = false;
+
+    // Leader hive-mind assignment — set by LeaderBattleManager, executed by EntityAIExecuteLeaderOrder
+    private BlockPos leaderAssignedPosition;
+    private LeaderAction leaderAssignedAction;
+
+    // Force-return — set by LeaderBattleManager when captain is >25 blocks from leader squad.
+    // Picked up by EntityAISoldierFormation at priority 1 so it overrides chasing.
+    private boolean forceReturn       = false;
+    private BlockPos forceReturnTarget = null;
 
     public EntitySoldierBase(World worldIn) {
         super(worldIn);
@@ -73,17 +92,19 @@ public abstract class EntitySoldierBase extends EntityMob {
         this.weapon = null; // No weapon by default
         this.weaponEnchanted = false;
         this.weaponDurability = 0;
+        this.tool = null;
+        this.toolDurability = 0;
         this.lastHitWhileEatingTime = 0;
         this.isEatingDuringRetreat = false;
         this.isCaptain = false;
         this.hordeMode = true;
-        this.avoidClumping = true;
-        this.guardLeaderFormation = false;
         this.pathfindThroughWater = false;
         this.captainUUID = null;
         this.squadSoldiers = new java.util.ArrayList<>();
-        this.lastPos = null;
-        this.stuckTicks = 0;
+        this.wasInWater = false;
+        this.isBreakingBlock = false;
+        this.leaderAssignedPosition = null;
+        this.leaderAssignedAction = null;
     }
 
     @Override
@@ -91,51 +112,42 @@ public abstract class EntitySoldierBase extends EntityMob {
         // Priority 0: Swimming (highest - always active)
         this.tasks.addTask(0, new EntityAISwimming(this));
 
-        // Priority 1: Get out of water (escape water immediately, pathfind 3+ blocks from water edge)
-        this.tasks.addTask(1, new EntityAIGetOutOfWater(this, 1.2D));
+        // Priority 1: Soldier formation (soldiers stay near their captain)
+        this.tasks.addTask(1, new EntityAISoldierFormation(this));
 
-        // Priority 2: Captain guard formation (captains surround leader in guard mode)
-        this.tasks.addTask(2, new EntityAICaptainGuardLeader(this));
+        // Priority 2: Retreat (follow captain + limit aggro bursts when RETREAT order is active)
+        this.tasks.addTask(2, new EntityAIRetreat(this));
 
-        // Priority 3: Soldier formation (soldiers stay near their captain)
-        this.tasks.addTask(3, new EntityAISoldierFormation(this));
+        // Priority 3: Combat heal (flee + eat when damaged below 50%; suppressed during retreat)
+        this.tasks.addTask(3, new EntityAICombatHeal(this));
 
-        // Priority 4: Horde avoidance (retreat from large groups of enemies while attacking)
-        this.tasks.addTask(4, new EntityAIHordeAvoidance(this, 1.0D));
+        // Priority 8: Work tasks (orders supersede combat)
+        this.tasks.addTask(8, new EntityAIWorkTask(this));
 
-        // Priority 5: Retreat to leader (low health or too far)
-        this.tasks.addTask(5, new EntityAIRetreatToLeader(this));
+        // Priority 9: Attack melee (extended reach)
+        this.tasks.addTask(9, new EntityAIAttackMeleeExtended(this, 1.0D, false));
 
-        // Priority 6: Guard mode return (leader calls soldiers back, can attack while moving)
-        this.tasks.addTask(6, new EntityAIGuardModeReturn(this));
+        // Priority 10: Passive eat (out of combat only, stands still to eat)
+        this.tasks.addTask(10, new EntityAIEatFood(this));
 
-        // Priority 7: Work tasks (orders supersede combat)
-        this.tasks.addTask(7, new EntityAIWorkTask(this));
+        // Priority 11: Move towards restriction
+        this.tasks.addTask(11, new EntityAIMoveTowardsRestriction(this, 1.0D));
 
-        // Priority 8: Attack melee (extended reach)
-        this.tasks.addTask(8, new EntityAIAttackMeleeExtended(this, 1.0D, false));
+        // Priority 12: Execute leader hive-mind order (position + action assigned by LeaderBattleManager)
+        this.tasks.addTask(12, new EntityAIExecuteLeaderOrder(this));
 
-        // Priority 9: Eat food to heal
-        this.tasks.addTask(9, new EntityAIEatFood(this));
+        // Priority 13: Stay near leader (passive fallback when no leader order is assigned)
+        this.tasks.addTask(13, new EntityAIStayNearLeader(this));
 
-        // Priority 10: Move towards restriction
-        this.tasks.addTask(10, new EntityAIMoveTowardsRestriction(this, 1.0D));
+        // Priority 14: Wander (disabled during formations)
+        this.tasks.addTask(14, new EntityAIWanderConditional(this, 1.0D));
 
-        // Priority 11: Stay near leader (passive)
-        this.tasks.addTask(11, new EntityAIStayNearLeader(this));
+        // Priority 15: Watch and look around
+        this.tasks.addTask(15, new EntityAIWatchClosest(this, EntityPlayer.class, 8.0F));
+        this.tasks.addTask(15, new EntityAILookIdle(this));
 
-        // Priority 12: Wander (disabled during formations)
-        this.tasks.addTask(12, new EntityAIWanderConditional(this, 1.0D));
-
-        // Priority 13: Watch and look around
-        this.tasks.addTask(13, new EntityAIWatchClosest(this, EntityPlayer.class, 8.0F));
-        this.tasks.addTask(13, new EntityAILookIdle(this));
-
-        // Priority 14: Avoid clumping (low-cost, only if enabled)
-        this.tasks.addTask(14, new EntityAIAvoidClumping(this));
-
-        // Priority 15: Guard leader formation (low-cost, only if enabled)
-        this.tasks.addTask(15, new EntityAIGuardLeaderFormation(this));
+        // Priority 16: Passively collect herbs while moving (mutex 0 — never blocks other AIs)
+        this.tasks.addTask(16, new EntityAIPassiveHerbCollect(this));
 
         // Targeting tasks
         this.targetTasks.addTask(1, new EntityAIHurtByTarget(this, false));
@@ -147,7 +159,7 @@ public abstract class EntitySoldierBase extends EntityMob {
     protected void applyEntityAttributes() {
         super.applyEntityAttributes();
         this.getEntityAttribute(SharedMonsterAttributes.FOLLOW_RANGE).setBaseValue(35.0D);
-        this.getEntityAttribute(SharedMonsterAttributes.MOVEMENT_SPEED).setBaseValue(0.253D); // 10% speed increase
+        this.getEntityAttribute(SharedMonsterAttributes.MOVEMENT_SPEED).setBaseValue(0.275D); // 10% speed increase
         this.getEntityAttribute(SharedMonsterAttributes.ATTACK_DAMAGE).setBaseValue(3.0D);
         this.getEntityAttribute(SharedMonsterAttributes.ARMOR).setBaseValue(2.0D);
         this.getEntityAttribute(SharedMonsterAttributes.MAX_HEALTH).setBaseValue(20.0D);
@@ -173,26 +185,9 @@ public abstract class EntitySoldierBase extends EntityMob {
     public void onEntityUpdate() {
         super.onEntityUpdate();
 
-        // Auto-equip assigned weapon
-        if (!world.isRemote && weapon != null) {
-            ItemStack currentWeapon = this.getHeldItemMainhand();
-
-            // Check if we need to equip the weapon
-            boolean needsEquip = false;
-            if (currentWeapon.isEmpty()) {
-                needsEquip = true;
-            } else {
-                // Check if current weapon matches assigned weapon
-                ResourceLocation currentItemRL = currentWeapon.getItem().getRegistryName();
-                String currentItemID = currentItemRL != null ? currentItemRL.toString() : "";
-                if (!currentItemID.equals(weapon)) {
-                    needsEquip = true;
-                }
-            }
-
-            if (needsEquip) {
-                equipAssignedWeapon();
-            }
+        // Dynamic mainhand: weapon in combat, tool during work, empty otherwise
+        if (!world.isRemote) {
+            updateMainhandItem();
         }
 
         // Auto-equip golden helmet for captains
@@ -240,150 +235,94 @@ public abstract class EntitySoldierBase extends EntityMob {
             }
         }
 
-        // Stuck detection - fixes water edge bobbing and captain spinning
-        if (!world.isRemote && this.getNavigator().getPath() != null) {
-            BlockPos currentPos = this.getPosition();
+        // Water exit nudge - prevents edge bobbing by pushing entity away from water
+        if (!world.isRemote) {
+            boolean currentlyInWater = this.isInWater();
 
-            if (lastPos != null && lastPos.equals(currentPos)) {
-                // Entity hasn't moved - increment stuck counter
-                stuckTicks++;
+            // Detect when entity just exited water
+            if (wasInWater && !currentlyInWater && this.getNavigator().getPath() != null) {
+                // Get navigation target direction
+                net.minecraft.pathfinding.Path path = this.getNavigator().getPath();
+                if (path != null && path.getCurrentPathLength() > 0) {
+                    net.minecraft.pathfinding.PathPoint target = path.getPathPointFromIndex(Math.min(path.getCurrentPathIndex() + 1, path.getCurrentPathLength() - 1));
+                    if (target != null) {
+                        // Calculate direction toward navigation target
+                        double dx = target.x - this.posX;
+                        double dz = target.z - this.posZ;
+                        double distance = Math.sqrt(dx * dx + dz * dz);
 
-                if (stuckTicks >= STUCK_TIMEOUT) {
-                    // Entity is stuck - clear navigation and move away from water if near it
-                    this.getNavigator().clearPath();
-
-                    // Check if stuck near water - if so, actively move away
-                    if (isNearWater(currentPos)) {
-                        BlockPos awayFromWater = findPositionAwayFromWater(currentPos);
-                        if (awayFromWater != null) {
-                            this.getNavigator().tryMoveToXYZ(awayFromWater.getX(), awayFromWater.getY(), awayFromWater.getZ(), 1.2D);
+                        if (distance > 0.1) {
+                            // Apply nudge in direction of movement
+                            double nudgeX = (dx / distance) * WATER_EXIT_NUDGE_STRENGTH;
+                            double nudgeZ = (dz / distance) * WATER_EXIT_NUDGE_STRENGTH;
+                            this.motionX += nudgeX;
+                            this.motionZ += nudgeZ;
                         }
                     }
-
-                    stuckTicks = 0;
-                    lastPos = null;
                 }
-            } else {
-                // Entity has moved - reset stuck counter
-                stuckTicks = 0;
-                lastPos = currentPos;
             }
-        } else {
-            // No active path - reset stuck detection
-            stuckTicks = 0;
-            lastPos = null;
+
+            // Update water state for next tick
+            wasInWater = currentlyInWater;
+        }
+
+    }
+
+
+    private void updateMainhandItem() {
+        if (isEatingDuringRetreat) return; // eating AI owns the hand until it finishes
+
+        ItemStack desired = ItemStack.EMPTY;
+
+        if ((this.getAttackTarget() != null || weaponDrawn) && weapon != null) {
+            // Combat or forced-draw: show weapon
+            desired = buildItemStack(weapon, weaponDurability);
+        } else if (tool != null && com.yourname.intelligentmobs.task.SingleBlockTask.getTaskForSoldier(this.getUniqueID()) != null) {
+            // Working (digshaft, getwood, etc.): show tool
+            desired = buildItemStack(tool, toolDurability);
+        }
+
+        ItemStack current = this.getHeldItemMainhand();
+        ResourceLocation currentRL = current.isEmpty() ? null : current.getItem().getRegistryName();
+        ResourceLocation desiredRL = desired.isEmpty() ? null : desired.getItem().getRegistryName();
+        boolean sameItem = (currentRL == null && desiredRL == null)
+            || (currentRL != null && currentRL.equals(desiredRL));
+        if (!sameItem) {
+            this.setItemStackToSlot(EntityEquipmentSlot.MAINHAND, desired);
         }
     }
 
-    /**
-     * Check if entity is near water (within 3 blocks)
-     */
-    private boolean isNearWater(BlockPos pos) {
-        for (int x = -3; x <= 3; x++) {
-            for (int y = -1; y <= 1; y++) {
-                for (int z = -3; z <= 3; z++) {
-                    BlockPos checkPos = pos.add(x, y, z);
-                    if (world.getBlockState(checkPos).getMaterial() == net.minecraft.block.material.Material.WATER) {
-                        return true;
-                    }
-                }
-            }
+    private ItemStack buildItemStack(String itemId, int durability) {
+        Item item = Item.REGISTRY.getObject(new ResourceLocation(itemId));
+        if (item == null) return ItemStack.EMPTY;
+        ItemStack stack = new ItemStack(item);
+        if (durability > 0) {
+            int damage = stack.getMaxDamage() - durability;
+            if (damage > 0) stack.setItemDamage(damage);
         }
-        return false;
-    }
-
-    /**
-     * Find a position away from water when stuck at water edge
-     */
-    private BlockPos findPositionAwayFromWater(BlockPos currentPos) {
-        // Calculate direction away from water center
-        double totalWaterX = 0;
-        double totalWaterZ = 0;
-        int waterCount = 0;
-
-        // Find all nearby water blocks
-        for (int x = -4; x <= 4; x++) {
-            for (int z = -4; z <= 4; z++) {
-                BlockPos checkPos = currentPos.add(x, 0, z);
-                if (world.getBlockState(checkPos).getMaterial() == net.minecraft.block.material.Material.WATER) {
-                    totalWaterX += checkPos.getX();
-                    totalWaterZ += checkPos.getZ();
-                    waterCount++;
-                }
-            }
-        }
-
-        if (waterCount == 0) {
-            return null; // No water nearby
-        }
-
-        // Calculate water center
-        double waterCenterX = totalWaterX / waterCount;
-        double waterCenterZ = totalWaterZ / waterCount;
-
-        // Move away from water center
-        double awayX = currentPos.getX() - waterCenterX;
-        double awayZ = currentPos.getZ() - waterCenterZ;
-        double distance = Math.sqrt(awayX * awayX + awayZ * awayZ);
-
-        if (distance < 0.1) {
-            // Directly above/below water - pick random direction
-            awayX = (rand.nextDouble() - 0.5) * 2;
-            awayZ = (rand.nextDouble() - 0.5) * 2;
-            distance = Math.sqrt(awayX * awayX + awayZ * awayZ);
-        }
-
-        // Normalize and move 4 blocks away
-        awayX = (awayX / distance) * 4.0;
-        awayZ = (awayZ / distance) * 4.0;
-
-        return new BlockPos(currentPos.getX() + awayX, currentPos.getY(), currentPos.getZ() + awayZ);
-    }
-
-    private void equipAssignedWeapon() {
-        if (weapon == null) return;
-
-        Item weaponItem = Item.REGISTRY.getObject(new ResourceLocation(weapon));
-        if (weaponItem == null) return;
-
-        ItemStack weaponStack = new ItemStack(weaponItem);
-
-        // Set durability
-        if (weaponDurability > 0) {
-            int maxDamage = weaponStack.getMaxDamage();
-            int damage = maxDamage - weaponDurability;
-            weaponStack.setItemDamage(damage);
-        }
-
-        // Make unbreakable if enchanted (placeholder for enchantments)
-        if (weaponEnchanted) {
-            if (!weaponStack.hasTagCompound()) {
-                weaponStack.setTagCompound(new NBTTagCompound());
-            }
-            // Enchantments will be added here later
-        }
-
-        this.setItemStackToSlot(EntityEquipmentSlot.MAINHAND, weaponStack);
+        return stack;
     }
 
     @Override
     public boolean attackEntityFrom(DamageSource source, float amount) {
         boolean result = super.attackEntityFrom(source, amount);
 
-        // If hit while eating during retreat, drop food and set cooldown
-        if (result && !world.isRemote && isEatingDuringRetreat && foodCount > 0) {
-            // Drop one food item
-            Item foodItem = Item.REGISTRY.getObject(new ResourceLocation(foodID));
-            if (foodItem != null) {
-                this.entityDropItem(new ItemStack(foodItem, 1), 0.0F);
-                foodCount--;
+        if (result && !world.isRemote) {
+            // If hit while eating during retreat, drop food and set cooldown
+            if (isEatingDuringRetreat && foodCount > 0) {
+                Item foodItem = Item.REGISTRY.getObject(new ResourceLocation(foodID));
+                if (foodItem != null) {
+                    this.entityDropItem(new ItemStack(foodItem, 1), 0.0F);
+                    foodCount--;
+                }
+                lastHitWhileEatingTime = world.getTotalWorldTime();
+                isEatingDuringRetreat = false;
             }
 
-            // Set eating cooldown (5 seconds)
-            lastHitWhileEatingTime = world.getTotalWorldTime();
-
-            // Stop eating
-            isEatingDuringRetreat = false;
+            // Trigger combat heal if health drops below 50%
+            if (this.getHealth() < this.getMaxHealth() * 0.5f) {
+                combatHealTriggered = true;
+            }
         }
 
         return result;
@@ -403,9 +342,10 @@ public abstract class EntitySoldierBase extends EntityMob {
                 getPosition()
             );
 
-            // If this is a captain, reassign their squad to the closest captain
-            if (isCaptain && squadSoldiers != null && !squadSoldiers.isEmpty()) {
-                reassignSquadToClosestCaptain();
+            if (isCaptain) {
+                handleCaptainDeath();
+            } else if (captainUUID != null) {
+                handleSoldierDeath();
             }
 
             ClanManager manager = ClanManager.get(world);
@@ -414,61 +354,179 @@ public abstract class EntitySoldierBase extends EntityMob {
     }
 
     /**
-     * Reassign this captain's squad to the closest remaining captain
-     * Called when a captain dies
+     * Called when this captain dies.
+     *
+     * ≥2 surviving squad members → promote the highest-health soldier to captain.
+     *    1 surviving squad member → merge that lone soldier into the nearest other squad.
+     *    0 surviving squad members → nothing.
      */
-    private void reassignSquadToClosestCaptain() {
-        Clan clan = getClan();
-        if (clan == null) return;
+    private void handleCaptainDeath() {
+        // If we were merged into another captain, remove ourselves from their list
+        if (isMergedCaptain && captainUUID != null) {
+            EntitySoldierBase effectiveCaptain = getCaptain();
+            if (effectiveCaptain != null) effectiveCaptain.removeMergedSubCaptain(getUniqueID());
+        }
 
-        // Find closest captain
-        EntitySoldierBase closestCaptain = null;
-        double closestDistance = Double.MAX_VALUE;
+        // Release any sub-captains we were commanding back to independence
+        splitAllMergedSquads();
 
-        java.util.List<Entity> entityList = new java.util.ArrayList<>(world.loadedEntityList);
-        for (Entity entity : entityList) {
-            if (entity instanceof EntitySoldierBase && entity != this) {
-                EntitySoldierBase soldier = (EntitySoldierBase) entity;
-
-                // Check if same clan and is a captain
-                if (soldier.getClanName() != null && soldier.getClanName().equals(clanName) && soldier.isCaptain()) {
-                    double distance = this.getDistance(soldier);
-                    if (distance < closestDistance) {
-                        closestDistance = distance;
-                        closestCaptain = soldier;
-                    }
-                }
+        // Collect living squad members (entities in world with captainUUID == this)
+        java.util.List<EntitySoldierBase> survivors = new java.util.ArrayList<>();
+        for (Entity e : new java.util.ArrayList<>(world.loadedEntityList)) {
+            if (e instanceof EntitySoldierBase && e != this) {
+                EntitySoldierBase s = (EntitySoldierBase) e;
+                if (getUniqueID().equals(s.getCaptainUUID())) survivors.add(s);
             }
         }
 
-        // Reassign squad to closest captain
-        if (closestCaptain != null) {
-            int reassignedCount = 0;
-            for (java.util.UUID soldierUUID : new java.util.ArrayList<>(squadSoldiers)) {
-                // Find soldier entity
-                for (Entity entity : entityList) {
-                    if (entity.getUniqueID().equals(soldierUUID) && entity instanceof EntitySoldierBase) {
-                        EntitySoldierBase squadMember = (EntitySoldierBase) entity;
-
-                        // Reassign to closest captain
-                        squadMember.setCaptainUUID(closestCaptain.getUniqueID());
-                        closestCaptain.addSquadSoldier(soldierUUID);
-                        reassignedCount++;
-                        break;
-                    }
-                }
+        if (survivors.size() >= 2) {
+            // Promote highest-health soldier
+            EntitySoldierBase newCaptain = survivors.get(0);
+            for (EntitySoldierBase s : survivors) {
+                if (s.getHealth() > newCaptain.getHealth()) newCaptain = s;
             }
+            newCaptain.setCaptain(true);
+            newCaptain.setCaptainUUID(null);
+            if (newCaptain.squadSoldiers == null) newCaptain.squadSoldiers = new java.util.ArrayList<>();
+            else newCaptain.squadSoldiers.clear();
 
+            for (EntitySoldierBase s : survivors) {
+                if (s == newCaptain) continue;
+                s.setCaptainUUID(newCaptain.getUniqueID());
+                newCaptain.addSquadSoldier(s.getUniqueID());
+            }
             com.yourname.intelligentmobs.IntelligentMobsMod.logger.info(
-                "Captain " + soldierID + " died. Reassigned " + reassignedCount +
-                " soldiers to closest captain (ID: " + closestCaptain.getSoldierID() + ")"
-            );
-        } else {
-            com.yourname.intelligentmobs.IntelligentMobsMod.logger.warn(
-                "Captain " + soldierID + " died but no other captain found to reassign " +
-                squadSoldiers.size() + " soldiers"
-            );
+                "Captain " + soldierID + " died. Promoted " + newCaptain.getSoldierID() +
+                " to captain of " + (survivors.size() - 1) + " soldiers.");
+
+        } else if (survivors.size() == 1) {
+            // Lone soldier — merge into nearest other squad
+            EntitySoldierBase loner = survivors.get(0);
+            loner.setCaptain(false);
+            EntitySoldierBase otherCaptain = findNearestOtherCaptain(loner);
+            if (otherCaptain != null) {
+                loner.setCaptainUUID(otherCaptain.getUniqueID());
+                otherCaptain.addSquadSoldier(loner.getUniqueID());
+                com.yourname.intelligentmobs.IntelligentMobsMod.logger.info(
+                    "Captain " + soldierID + " died. Lone survivor merged into captain " +
+                    otherCaptain.getSoldierID() + "'s squad.");
+            } else {
+                loner.setCaptainUUID(null); // Falls under the leader
+                com.yourname.intelligentmobs.IntelligentMobsMod.logger.info(
+                    "Captain " + soldierID + " died. Lone survivor has no captain to join.");
+            }
         }
+    }
+
+    /**
+     * Called when a non-captain soldier dies.
+     * Removes this soldier from the captain's squad list; if the captain is now
+     * alone (no remaining followers), demotes and merges them into the nearest squad.
+     */
+    private void handleSoldierDeath() {
+        // Remove this soldier from captain's list
+        EntitySoldierBase captain = getCaptain();
+        if (captain == null) return;
+        captain.removeSquadSoldier(getUniqueID());
+
+        // If captain now has no soldiers, demote and merge
+        if (captain.squadSoldiers == null || captain.squadSoldiers.isEmpty()) {
+            captain.setCaptain(false);
+            EntitySoldierBase otherCaptain = findNearestOtherCaptain(captain);
+            if (otherCaptain != null) {
+                captain.setCaptainUUID(otherCaptain.getUniqueID());
+                otherCaptain.addSquadSoldier(captain.getUniqueID());
+                com.yourname.intelligentmobs.IntelligentMobsMod.logger.info(
+                    "Captain " + captain.getSoldierID() + " lost last soldier. Demoted and merged into " +
+                    otherCaptain.getSoldierID() + "'s squad.");
+            } else {
+                captain.setCaptainUUID(null); // Falls under the leader
+                com.yourname.intelligentmobs.IntelligentMobsMod.logger.info(
+                    "Captain " + captain.getSoldierID() + " lost last soldier. No other captain to join.");
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Squad merge / split
+    // -------------------------------------------------------------------------
+
+    /**
+     * Soft-merge this captain's squad under {@code effectiveCaptain}.
+     * This captain retains command of their own soldiers but also follows the
+     * effective captain via formation AI (captainUUID is set to effectiveCaptain).
+     * Soldiers navigate: soldiers → sub-captain → effective captain.
+     */
+    public void mergeSquadInto(EntitySoldierBase effectiveCaptain) {
+        if (effectiveCaptain == null || effectiveCaptain == this) return;
+        if (effectiveCaptain.getUniqueID().equals(captainUUID)) return; // already merged
+        this.captainUUID = effectiveCaptain.getUniqueID();
+        this.isMergedCaptain = true;
+        effectiveCaptain.addMergedSubCaptain(this.getUniqueID());
+    }
+
+    /**
+     * Restore this sub-captain to independent status.
+     * Removes captainUUID link and notifies the effective captain.
+     */
+    public void splitFromMerge() {
+        if (captainUUID != null) {
+            EntitySoldierBase effectiveCaptain = getCaptain();
+            if (effectiveCaptain != null) effectiveCaptain.removeMergedSubCaptain(getUniqueID());
+        }
+        this.captainUUID = null;
+        this.isMergedCaptain = false;
+    }
+
+    /**
+     * Release all sub-captains merged into this captain back to independence.
+     * Called on death of the effective captain and on "split" orders.
+     */
+    public void splitAllMergedSquads() {
+        if (mergedSubCaptains == null || mergedSubCaptains.isEmpty()) return;
+        for (java.util.UUID subUUID : new java.util.ArrayList<>(mergedSubCaptains)) {
+            for (Entity e : new java.util.ArrayList<>(world.loadedEntityList)) {
+                if (e instanceof EntitySoldierBase && e.getUniqueID().equals(subUUID)) {
+                    EntitySoldierBase sub = (EntitySoldierBase) e;
+                    sub.captainUUID = null;
+                    sub.isMergedCaptain = false;
+                    break;
+                }
+            }
+        }
+        mergedSubCaptains.clear();
+    }
+
+    public boolean isMergedCaptain() { return isMergedCaptain; }
+
+    public void addMergedSubCaptain(java.util.UUID uuid) {
+        if (mergedSubCaptains == null) mergedSubCaptains = new java.util.ArrayList<>();
+        if (!mergedSubCaptains.contains(uuid)) mergedSubCaptains.add(uuid);
+    }
+
+    public void removeMergedSubCaptain(java.util.UUID uuid) {
+        if (mergedSubCaptains != null) mergedSubCaptains.remove(uuid);
+    }
+
+    public java.util.List<java.util.UUID> getMergedSubCaptains() {
+        return mergedSubCaptains != null ? mergedSubCaptains : java.util.Collections.emptyList();
+    }
+
+    // -------------------------------------------------------------------------
+
+    /** Returns the nearest captain in the same clan, excluding {@code self}. */
+    private EntitySoldierBase findNearestOtherCaptain(EntitySoldierBase self) {
+        EntitySoldierBase best = null;
+        double minDist = Double.MAX_VALUE;
+        for (Entity e : new java.util.ArrayList<>(world.loadedEntityList)) {
+            if (!(e instanceof EntitySoldierBase) || e == self || e == this) continue;
+            EntitySoldierBase s = (EntitySoldierBase) e;
+            if (!s.isCaptain()) continue;
+            if (s.getClanName() == null || !s.getClanName().equals(clanName)) continue;
+            double d = self.getDistance(s);
+            if (d < minDist) { minDist = d; best = s; }
+        }
+        return best;
     }
 
     @Override
@@ -625,17 +683,17 @@ public abstract class EntitySoldierBase extends EntityMob {
         if (compound.hasKey("WeaponDurability")) {
             this.weaponDurability = compound.getInteger("WeaponDurability");
         }
+        if (compound.hasKey("Tool")) {
+            this.tool = compound.getString("Tool");
+        }
+        if (compound.hasKey("ToolDurability")) {
+            this.toolDurability = compound.getInteger("ToolDurability");
+        }
         if (compound.hasKey("IsCaptain")) {
             this.isCaptain = compound.getBoolean("IsCaptain");
         }
         if (compound.hasKey("HordeMode")) {
             this.hordeMode = compound.getBoolean("HordeMode");
-        }
-        if (compound.hasKey("AvoidClumping")) {
-            this.avoidClumping = compound.getBoolean("AvoidClumping");
-        }
-        if (compound.hasKey("GuardLeaderFormation")) {
-            this.guardLeaderFormation = compound.getBoolean("GuardLeaderFormation");
         }
         if (compound.hasKey("PathfindThroughWater")) {
             this.pathfindThroughWater = compound.getBoolean("PathfindThroughWater");
@@ -655,6 +713,22 @@ public abstract class EntitySoldierBase extends EntityMob {
             }
         } else {
             this.squadSoldiers = new java.util.ArrayList<>();
+        }
+        if (compound.hasKey("IsMergedCaptain")) {
+            this.isMergedCaptain = compound.getBoolean("IsMergedCaptain");
+        }
+        if (compound.hasKey("MergedSubCaptains")) {
+            int[] arr = compound.getIntArray("MergedSubCaptains");
+            this.mergedSubCaptains = new java.util.ArrayList<>();
+            for (int i = 0; i < arr.length; i += 4) {
+                if (i + 3 < arr.length) {
+                    long most = ((long) arr[i] << 32) | (arr[i + 1] & 0xFFFFFFFFL);
+                    long least = ((long) arr[i + 2] << 32) | (arr[i + 3] & 0xFFFFFFFFL);
+                    this.mergedSubCaptains.add(new java.util.UUID(most, least));
+                }
+            }
+        } else {
+            this.mergedSubCaptains = new java.util.ArrayList<>();
         }
         // Note: lastHitWhileEatingTime and isEatingDuringRetreat are runtime-only, not persisted
         updateCustomName();
@@ -680,10 +754,12 @@ public abstract class EntitySoldierBase extends EntityMob {
         }
         compound.setBoolean("WeaponEnchanted", this.weaponEnchanted);
         compound.setInteger("WeaponDurability", this.weaponDurability);
+        if (this.tool != null) {
+            compound.setString("Tool", this.tool);
+        }
+        compound.setInteger("ToolDurability", this.toolDurability);
         compound.setBoolean("IsCaptain", this.isCaptain);
         compound.setBoolean("HordeMode", this.hordeMode);
-        compound.setBoolean("AvoidClumping", this.avoidClumping);
-        compound.setBoolean("GuardLeaderFormation", this.guardLeaderFormation);
         compound.setBoolean("PathfindThroughWater", this.pathfindThroughWater);
         if (this.captainUUID != null) {
             compound.setUniqueId("CaptainUUID", this.captainUUID);
@@ -698,6 +774,18 @@ public abstract class EntitySoldierBase extends EntityMob {
                 squadArray[i * 4 + 3] = (int) uuid.getLeastSignificantBits();
             }
             compound.setIntArray("SquadSoldiers", squadArray);
+        }
+        compound.setBoolean("IsMergedCaptain", this.isMergedCaptain);
+        if (this.mergedSubCaptains != null && !this.mergedSubCaptains.isEmpty()) {
+            int[] arr = new int[this.mergedSubCaptains.size() * 4];
+            for (int i = 0; i < this.mergedSubCaptains.size(); i++) {
+                java.util.UUID uuid = this.mergedSubCaptains.get(i);
+                arr[i * 4] = (int) (uuid.getMostSignificantBits() >> 32);
+                arr[i * 4 + 1] = (int) uuid.getMostSignificantBits();
+                arr[i * 4 + 2] = (int) (uuid.getLeastSignificantBits() >> 32);
+                arr[i * 4 + 3] = (int) uuid.getLeastSignificantBits();
+            }
+            compound.setIntArray("MergedSubCaptains", arr);
         }
     }
 
@@ -792,6 +880,34 @@ public abstract class EntitySoldierBase extends EntityMob {
         }
     }
 
+    public String getTool() {
+        return tool;
+    }
+
+    public void setTool(String tool) {
+        this.tool = tool;
+    }
+
+    public int getToolDurability() {
+        return toolDurability;
+    }
+
+    public void setToolDurability(int toolDurability) {
+        this.toolDurability = toolDurability;
+    }
+
+    /** Reduce tool durability by {@code damage}; clears the tool when it breaks. */
+    public void damageTool(int damage) {
+        if (this.tool == null) return;
+        if (this.toolDurability > 0) {
+            this.toolDurability -= damage;
+            if (this.toolDurability <= 0) {
+                this.tool = null;
+                this.toolDurability = 0;
+            }
+        }
+    }
+
     @Override
     public boolean canPickUpLoot() {
         return true;
@@ -831,9 +947,48 @@ public abstract class EntitySoldierBase extends EntityMob {
         this.isEatingDuringRetreat = eating;
     }
 
+    public boolean isBreakingBlock() {
+        return isBreakingBlock;
+    }
+
+    public void setBreakingBlock(boolean breaking) {
+        this.isBreakingBlock = breaking;
+    }
+
+    public BlockPos getLeaderAssignedPosition() {
+        return leaderAssignedPosition;
+    }
+
+    public void setLeaderAssignedPosition(BlockPos pos) {
+        this.leaderAssignedPosition = pos;
+    }
+
+    public LeaderAction getLeaderAssignedAction() {
+        return leaderAssignedAction;
+    }
+
+    public void setLeaderAssignedAction(LeaderAction action) {
+        this.leaderAssignedAction = action;
+    }
+
+    public boolean isForceReturn() { return forceReturn; }
+    public BlockPos getForceReturnTarget() { return forceReturnTarget; }
+    public void setForceReturn(boolean val, BlockPos target) {
+        this.forceReturn       = val;
+        this.forceReturnTarget = target;
+    }
+
     /**
      * Check if soldier can eat (not on cooldown from being hit)
      */
+    public boolean hasCombatHealTrigger() {
+        return combatHealTriggered;
+    }
+
+    public void consumeCombatHealTrigger() {
+        combatHealTriggered = false;
+    }
+
     public boolean canEatFood() {
         long currentTime = world.getTotalWorldTime();
         long cooldownTicks = 100; // 5 seconds
@@ -848,21 +1003,8 @@ public abstract class EntitySoldierBase extends EntityMob {
         this.hordeMode = hordeMode;
     }
 
-    public boolean isAvoidClumping() {
-        return avoidClumping;
-    }
-
-    public void setAvoidClumping(boolean avoidClumping) {
-        this.avoidClumping = avoidClumping;
-    }
-
-    public boolean isGuardLeaderFormation() {
-        return guardLeaderFormation;
-    }
-
-    public void setGuardLeaderFormation(boolean guardLeaderFormation) {
-        this.guardLeaderFormation = guardLeaderFormation;
-    }
+    public boolean isWeaponDrawn() { return weaponDrawn; }
+    public void setWeaponDrawn(boolean weaponDrawn) { this.weaponDrawn = weaponDrawn; }
 
     public boolean isPathfindThroughWater() {
         return pathfindThroughWater;

@@ -1,6 +1,6 @@
 package com.yourname.intelligentmobs.ai;
 
-import com.yourname.intelligentmobs.entity.EntitySoldierBase;
+import com.yourname.intelligentmobs.task.SingleBlockTask;
 import net.minecraft.block.material.Material;
 import net.minecraft.entity.EntityCreature;
 import net.minecraft.entity.ai.EntityAIBase;
@@ -16,7 +16,6 @@ import net.minecraft.world.World;
  * - Saves original pathfinding destination before escaping
  * - Pathfinds through water toward destination while escaping
  * - Restores original path when back on land
- * - Sends chat message if stuck in water for too long
  */
 public class EntityAIGetOutOfWater extends EntityAIBase {
     private final EntityCreature entity;
@@ -25,10 +24,7 @@ public class EntityAIGetOutOfWater extends EntityAIBase {
     private BlockPos targetPos; // Land position to escape to
     private BlockPos originalDestination; // Original pathfinding destination (restored after)
     private int checkCooldown;
-    private int stuckTimer; // Track how long stuck in water
-    private static final int CHECK_INTERVAL = 10; // Check every 0.5 seconds
-    private static final int STUCK_MESSAGE_THRESHOLD = 400; // Send message after 20 seconds stuck
-    private boolean messageSent; // Track if we already sent stuck message
+    private static final int CHECK_INTERVAL = 20; // Check every 1 second
 
     public EntityAIGetOutOfWater(EntityCreature entity, double speed) {
         this.entity = entity;
@@ -36,13 +32,16 @@ public class EntityAIGetOutOfWater extends EntityAIBase {
         this.speed = speed;
         this.setMutexBits(0); // No mutex - allow concurrent attack AI
         this.checkCooldown = 0;
-        this.stuckTimer = 0;
-        this.messageSent = false;
         this.originalDestination = null;
     }
 
     @Override
     public boolean shouldExecute() {
+        // Disabled when the soldier has an active task
+        if (SingleBlockTask.getTaskForSoldier(entity.getUniqueID()) != null) {
+            return false;
+        }
+
         // Check periodically
         if (checkCooldown > 0) {
             checkCooldown--;
@@ -95,6 +94,11 @@ public class EntityAIGetOutOfWater extends EntityAIBase {
 
     @Override
     public boolean shouldContinueExecuting() {
+        // Stop if a task has been assigned
+        if (SingleBlockTask.getTaskForSoldier(entity.getUniqueID()) != null) {
+            return false;
+        }
+
         // Stop if no longer in water AND not touching water
         if (!entity.isInWater() && !isTouchingWater()) {
             return false;
@@ -158,15 +162,6 @@ public class EntityAIGetOutOfWater extends EntityAIBase {
         if (pathfindTarget != null && entity.getNavigator().noPath()) {
             entity.getNavigator().tryMoveToXYZ(pathfindTarget.getX(), pathfindTarget.getY(), pathfindTarget.getZ(), speed);
         }
-
-        // Track stuck time
-        stuckTimer++;
-
-        // If stuck for too long, send chat message
-        if (stuckTimer > STUCK_MESSAGE_THRESHOLD && !messageSent && entity instanceof EntitySoldierBase) {
-            sendStuckInWaterMessage((EntitySoldierBase) entity);
-            messageSent = true;
-        }
     }
 
     @Override
@@ -183,28 +178,6 @@ public class EntityAIGetOutOfWater extends EntityAIBase {
 
         targetPos = null;
         originalDestination = null;
-        stuckTimer = 0;
-        messageSent = false;
-    }
-
-    /**
-     * Send chat message that soldier is stuck in water
-     */
-    private void sendStuckInWaterMessage(EntitySoldierBase soldier) {
-        String clanName = soldier.getClanName() != null ? soldier.getClanName() : "Unknown";
-        BlockPos pos = soldier.getPosition();
-
-        String message = net.minecraft.util.text.TextFormatting.YELLOW + "[" + clanName + " Soldier " + soldier.getSoldierID() + "] " +
-                        net.minecraft.util.text.TextFormatting.RED + "I'm stuck in water! " +
-                        net.minecraft.util.text.TextFormatting.GRAY +
-                        "at " + pos.getX() + ", " + pos.getY() + ", " + pos.getZ();
-
-        // Send to nearby players (within 64 blocks)
-        for (net.minecraft.entity.player.EntityPlayer player : world.playerEntities) {
-            if (player.getDistance(soldier) <= 64.0) {
-                player.sendMessage(new net.minecraft.util.text.TextComponentString(message));
-            }
-        }
     }
 
     /**

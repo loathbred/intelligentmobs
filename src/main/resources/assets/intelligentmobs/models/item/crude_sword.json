@@ -1,0 +1,12 @@
+{
+    "parent": "item/handheld",
+    "textures": {
+        "layer0": "intelligentmobs:items/crude_sword"
+    },
+    "overrides": [
+        {
+            "predicate": { "intelligentmobs:parrying": 1.0 },
+            "model": "intelligentmobs:item/crude_sword_parry"
+        }
+    ]
+}

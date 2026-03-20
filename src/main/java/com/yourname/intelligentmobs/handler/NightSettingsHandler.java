@@ -120,17 +120,11 @@ public class NightSettingsHandler {
                 }
 
                 if (isDangerous) {
-                    // Dangerous time settings (night/storm)
                     soldier.setHordeMode(true);
-                    soldier.setAvoidClumping(true);
-                    soldier.setGuardLeaderFormation(true);
-                    soldier.setPathfindThroughWater(false); // Anti-water pathfinding
+                    soldier.setPathfindThroughWater(false);
                 } else {
-                    // Safe time settings (day and clear)
                     soldier.setHordeMode(false);
-                    soldier.setAvoidClumping(false);
-                    soldier.setGuardLeaderFormation(false);
-                    soldier.setPathfindThroughWater(false); // Keep disabled during day too
+                    soldier.setPathfindThroughWater(false);
                 }
             }
         }

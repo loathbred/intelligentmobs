@@ -1,0 +1,7 @@
+itemGroup.intelligentmobs=Intelligent Mobs
+item.crude_helmet.name=Crude Helmet
+item.crude_chestplate.name=Crude Chestplate
+item.crude_leggings.name=Crude Leggings
+item.crude_boots.name=Crude Boots
+item.crude_sword.name=Crude Sword
+tile.nav_solid.name=Nav Solid

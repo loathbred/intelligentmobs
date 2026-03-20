@@ -7,7 +7,6 @@ import net.minecraft.entity.EntityLiving;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
-import net.minecraftforge.common.ForgeChunkManager;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.fml.common.eventhandler.SubscribeEvent;
 import net.minecraftforge.fml.common.gameevent.TickEvent;
@@ -22,22 +21,7 @@ public class LeaderSpawnHandler {
     private static final int MIN_SPAWN_DISTANCE = 500;
     private static final int MIN_LEADER_DISTANCE = 1000;
     private static final int MAX_SPAWN_ATTEMPTS = 100;
-    private static boolean initialized = false;
 
-    public static void init() {
-        if (!initialized) {
-            ForgeChunkManager.setForcedChunkLoadingCallback(
-                IntelligentMobsMod.instance,
-                (tickets, world) -> {
-                    for (ForgeChunkManager.Ticket ticket : tickets) {
-                        if (ticket.getType() == ForgeChunkManager.Type.ENTITY) {
-                        }
-                    }
-                }
-            );
-            initialized = true;
-        }
-    }
 
     public static void spawnInitialLeaders(World world) {
         if (world.isRemote) return;

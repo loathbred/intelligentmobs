@@ -3,6 +3,8 @@ package com.yourname.intelligentmobs.task;
 import net.minecraft.block.Block;
 import net.minecraft.util.math.BlockPos;
 
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -13,12 +15,16 @@ public class SingleBlockTask {
     // Task types
     public static final int TASK_TYPE_NORMAL = 0;
     public static final int TASK_TYPE_TREE = 1;
+    public static final int TASK_TYPE_GOTO = 2; // Navigate to position without breaking anything
 
     private BlockPos position;
     private Block expectedBlock;  // Block expected to be at position before breaking
     private Block targetBlock;    // Block to place after breaking (null/air = leave as air)
     private boolean completed;
     private int taskType;         // Task type for specialized behavior
+
+    // Queue of additional positions to process after the primary position
+    private Deque<BlockPos> queuedPositions;
 
     // Alert system - abandon task if condition is met
     private boolean alert;
@@ -102,6 +108,27 @@ public class SingleBlockTask {
         return taskType;
     }
 
+    /** Add a position to the back of the queue. Called during task setup. */
+    public void queueBlock(BlockPos pos) {
+        if (queuedPositions == null) queuedPositions = new ArrayDeque<>();
+        queuedPositions.add(pos);
+    }
+
+    /** True if there are more positions waiting after the current one. */
+    public boolean hasQueuedBlocks() {
+        return queuedPositions != null && !queuedPositions.isEmpty();
+    }
+
+    /**
+     * Advance to the next queued position.
+     * Called by EntityAIWorkTask after each block break instead of completing the task.
+     */
+    public void advanceToNextBlock() {
+        if (queuedPositions != null && !queuedPositions.isEmpty()) {
+            this.position = queuedPositions.poll();
+        }
+    }
+
     public static void assignTask(UUID soldierUUID, SingleBlockTask task) {
         soldierTasks.put(soldierUUID, task);
     }
@@ -116,5 +143,9 @@ public class SingleBlockTask {
 
     public static void clearAllTasks() {
         soldierTasks.clear();
+    }
+
+    public static java.util.Map<UUID, SingleBlockTask> getAllTasks() {
+        return soldierTasks;
     }
 }
