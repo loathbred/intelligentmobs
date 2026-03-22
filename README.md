@@ -1,412 +1,368 @@
-# RaceWars Mod
+# IntelligentMobs Mod
 
-A Minecraft 1.12.2 Forge mod featuring intelligent clan-based combat entities with advanced AI, formations, and tactical behaviors.
+A Minecraft 1.12.2 Forge mod featuring clan-based intelligent entities with advanced AI, tactical combat, shaft mining, and persistent state across world reloads.
 
-## Table of Contents
-- [Core Features](#core-features)
-- [Clan System](#clan-system)
-- [Combat System](#combat-system)
-- [Formation System](#formation-system)
-- [AI Behaviors](#ai-behaviors)
-- [Work System](#work-system)
-- [Equipment System](#equipment-system)
-- [Commands](#commands)
-- [Technical Details](#technical-details)
+- **Minecraft**: 1.12.2
+- **Forge**: 14.23.5.2768
+- **MCP Mappings**: stable_39
 
 ---
 
-## Core Features
+## Table of Contents
+- [Entity Types](#entity-types)
+- [Clan System](#clan-system)
+- [AI & Formation System](#ai--formation-system)
+- [Combat System](#combat-system)
+- [Block Breaking](#block-breaking)
+- [Shaft Mining System](#shaft-mining-system)
+- [Nav Blocks](#nav-blocks)
+- [Equipment System](#equipment-system)
+- [Parry System](#parry-system)
+- [Items](#items)
+- [Persistence](#persistence)
+- [Commands](#commands)
+- [Build](#build)
 
-### Intelligent Soldiers & Leaders
-- **Persistent entities** - Never despawn, maintain their state
-- **Enhanced mobility** - 10% base movement speed increase, 20% bonus in water
-- **Enhanced combat** - 2x attack speed, extended melee reach
-- **Smart pathfinding** - Long-distance checkpoint navigation, water avoidance
+---
 
-### Entity Types
-- **Leaders** - Command entire clans, issue orders, coordinate tactics
-- **Captains** - Lead squads of soldiers, position around leader
-- **Soldiers** - Follow captains or leader, execute work tasks
+## Entity Types
+
+### Leaders (`EntityLeaderBase`)
+Subtypes: `EntityZombieLeader`, `EntityHuskLeader`, `EntitySkeletonLeader`, `EntityStrayLeader`
+
+- Command an entire clan; issue formation and battle orders via `LeaderBattleManager`
+- Follow a formation captain (`EntityAILeaderFormation`) — cluster near the captain with the most soldiers
+- Detect and engage hordes; order squads to attack, hold, or retreat
+- Day/night cycle detection — issue different orders at night vs. day
+- `EntityAIBreakDoor` + `EntityAICombatBlockBreaking` — can break through obstacles
+- Guard mode: recall all soldiers to tight formation
+- Full chunk-loading support via `ForgeChunkManager`
+
+### Soldiers (`EntitySoldierBase`)
+Subtypes: `EntityZombieSoldier`, `EntityHuskSoldier`, `EntitySkeletonSoldier`, `EntityStraySoldier`
+
+- Assigned to a clan, optionally to a captain, optionally as a captain themselves
+- Execute leader-issued orders (FOLLOW / HOLD / ATTACK / RETREAT) via `EntityAIExecuteLeaderOrder`
+- Maintain formation around their captain via `EntityAISoldierFormation`
+- Execute work tasks (shaft digging, single-block tasks) via `EntityAIWorkTask`
+- Combat heal: flee and eat when health drops below 50% (`EntityAICombatHeal`)
+- `EntityAICombatBlockBreaking` — break any non-bedrock block when chasing a target
+- Supersquad system: captains can be soft-merged under an effective captain; sub-captains keep their soldiers but also follow the effective captain
+
+### Ghouls (`EntityGhoul`)
+- Hostile to all mobs except ghouls, spiders, creepers, and endermen
+- Burns in sunlight; gains Wither III when exposed to sky during day
+- Random spawn buffs (Speed, Strength, or Regeneration, 20% chance each)
+- Random attack debuffs on hit: Poison, Hunger, Slowness, Weakness, Blindness, or Nausea (5% each)
+- Drops bone + rotten flesh to clan resources when killed by a leader or soldier
+- `EntityAIGhoulBlockBreaking` — breaks whitelisted blocks when chasing a target
+- Retargets closest valid mob every 2.5 seconds
 
 ---
 
 ## Clan System
 
-### Hierarchy
+### Structure
 ```
 Leader (1 per clan)
-  ├─ Captain Squad 1 (up to 3 captains per clan)
-  │   └─ Soldiers (assigned to captain)
-  ├─ Captain Squad 2
-  │   └─ Soldiers
+  ├─ Captain (squad leader, optional)
+  │   └─ Soldiers (assigned to this captain)
+  ├─ Captain ...
   └─ Unassigned Soldiers
 ```
 
-### Clan Management
-- **UUID-based relationships** - Persistent soldier-captain-leader links
-- **Auto-squad assignment** - Unsquadded soldiers automatically assigned when captain promoted
-- **Clan identification** - Custom names, color-coded chat messages
-- **Visual markers** - Captains wear golden helmets
+### Clan Data (`Clan.java`)
+Each clan tracks:
+- **Resources**: bone, rotten flesh, wood, stone, iron, food, gold, diamond, emerald, coal (10 resource slots)
+- **Population** and **player affinity**
+- **Clan relations** — relationship score per other clan name
+- **Unlocked technology** — list of integer tech IDs
+- **Worshiped god**, **race**, **specialization**, **hat level**
+- **Base location** (BlockPos)
+- **Soldier UUID set** — all soldiers belonging to this clan
+- **Location memory** — named BlockPos map (e.g. known waypoints)
+- **Inventory** — list of ItemStacks
+
+### ClanManager (`ClanManager.java`)
+- Global singleton per world, persisted via `WorldSavedData`
+- Maps entity UUID → clan name for O(1) clan lookups
+- Tracks max leaders and next clan number
+
+---
+
+## AI & Formation System
+
+### Soldier AI (priority order)
+| Priority | Task | Mutex |
+|---|---|---|
+| 0 | Swimming | 0 |
+| 1 | `EntityAISoldierFormation` — navigate to captain | 0 |
+| 2 | `EntityAIRetreat` — flee + limit aggro on RETREAT order | 0 |
+| 3 | `EntityAICombatHeal` — flee and eat when below 50% HP | 0 |
+| 5 | `EntityAICombatBlockBreaking` — break obstructing blocks | 0 |
+| 8 | `EntityAIWorkTask` — execute assigned shaft/block task | 1 |
+| 9 | `EntityAIAttackMeleeExtended` — melee combat | 1 |
+| 10 | `EntityAIEatFood` — passive healing out of combat | 0 |
+| 11 | `EntityAIMoveTowardsRestriction` | 1 |
+| 12 | `EntityAIExecuteLeaderOrder` — move to leader-assigned position | 1 |
+| 13 | `EntityAIStayNearLeader` — passive 25-block follow | 1 |
+| 14 | `EntityAIWanderConditional` — disabled during formations | 1 |
+| 15 | Watch + LookIdle | 0 |
+| 16 | `EntityAIPassiveHerbCollect` | 0 |
+
+### Leader AI (priority order)
+| Priority | Task |
+|---|---|
+| 0 | Swimming |
+| 1 | `EntityAIDebugPathfinding` (debug command toggle) |
+| 2 | `EntityAILeaderFormation` — follow captain with most soldiers |
+| 4 | `EntityAICombatHealLeader` — flee + eat after melee hit |
+| 5 | `EntityAICombatBlockBreaking` — break any obstructing block |
+| 6 | `EntityAIBreakDoor` |
+| 7 | `EntityAIAttackMeleeExtended` |
+| 8 | `EntityAIEatFoodLeader` |
+| 9 | `EntityAIMoveTowardsRestriction` |
+| 14 | Watch + LookIdle |
+| 15 | `EntityAIPassiveHerbCollect` |
+
+### Supersquad / Squad Merge
+- `mergeSquadInto(effectiveCaptain)` — soft-merges a sub-captain under another captain
+- Sub-captain retains command of their own soldiers but also follows the effective captain
+- `EntityAIExecuteLeaderOrder` is suppressed on merged sub-captains to prevent stale-order conflicts with `EntityAISoldierFormation`
+- Merge state cleared in `mergeSquadInto()` to prevent stale position assignments
 
 ---
 
 ## Combat System
 
-### Combat Modifiers
-Auto-activate when leader detects hostiles:
-- **Horde Mode** - Switch aggro to closest hostile after each hit
-- **Guard Leader Formation** - Form evenly spaced formation around leader
-- **Avoid Clumping** - Maintain 1-block spacing between soldiers
-- **Auto-Equip Swords** - Arm unarmed soldiers when hostiles detected
+### LeaderBattleManager
+Runs every 40 ticks on the server while the leader has a living attack target.
+
+- Scans for hostile hordes within follow range
+- **Flank detection**: categorises hordes by `risk` (size × proximity)
+- **Default**: directs the squad to engage the nearest/weakest threat
+- Issues per-soldier actions: FOLLOW, HOLD, ATTACK, RETREAT
+- Sends colored chat announcements to nearby players
+- `orderSquadAttack(squad, horde, world)` — assigns ATTACK positions spread around horde center
+
+### Per-Soldier Battle Orders
+`LeaderAction` enum: `FOLLOW`, `HOLD`, `ATTACK`, `RETREAT`
+
+- Stored on each soldier as `leaderAssignedAction` + `leaderAssignedPosition`
+- Executed by `EntityAIExecuteLeaderOrder` (priority 12, mutex 1)
+- Persisted in NBT — orders survive world reload
+
+### Force Return
+- Leader can set `forceReturn=true` + `forceReturnTarget` on a captain
+- `EntityAISoldierFormation` (priority 1) overrides formation navigation to return first
+- Persisted in NBT
 
 ### Combat Behaviors
-- **Face-target-while-retreating** - Attack while backing away from threats
-- **No shield blocking delay** - Attack players regardless of shield state
-- **Concurrent AI execution** - Can attack while in formations/retreating (mutex 0 on positioning AI)
-- **Extended melee reach** - Configurable attack range
-- **2x attack speed** - 15-tick cooldown (vs 30-tick vanilla)
-
-### Tactical Retreat
-- **Horde Avoidance** - Retreat from 4+ hostiles within 12 blocks while attacking
-- **Low Health Retreat** - Fall back to leader when health < 40%
-- **Distance Retreat** - Return to leader if too far (>40 blocks)
-- **Guard Mode Return** - Leader can call all soldiers back
+- **Extended melee reach** — `EntityAIAttackMeleeExtended` hits targets slightly beyond vanilla range
+- **Horde mode** — soldiers re-target closest hostile after each hit
+- **Weapon draw** — force weapon in hand regardless of attack target
+- **2× attack speed** — 15-tick cooldown vs. 30-tick vanilla
+- **Combat heal** — soldiers/leaders flee + eat when health drops below 50%
 
 ---
 
-## Formation System
+## Block Breaking
 
-### Captain Guard Formation
-- **Activation** - Night time OR guard mode enabled
-- **Positioning** - Captains arrange evenly around leader
-  - Captain 0: 90° to leader's right (perpendicular)
-  - Captain 1: 270° to leader's left (perpendicular)
-  - Captain 2: 180° behind leader
-- **Relative to facing** - Positions rotate with leader's yaw direction
-- **Distance** - 5 blocks from leader
-- **Concurrent attacks** - Mutex 0 allows attacking while maintaining position
+### Ghoul Block Breaking (`EntityAIGhoulBlockBreaking`)
+- Activates when ghoul has a living target more than 1 block away and a block is in the way
+- Only breaks blocks on the **JSON whitelist** (`assets/intelligentmobs/ghoul_breakable_blocks.json`)
+- Whitelist covers: all wood door variants, fence gates, planks, logs, fences, glass, glass panes, cobblestone, stone, stairs, slabs, chests, crafting tables, etc.
+- Break speed: `1 / hardness / 30` per tick (glass ≈ 0.45s, wood door ≈ 4.5s)
+- No drops on break; plays `ENTITY_ZOMBIE_ATTACK_DOOR_WOOD` on completion
+- Arm swing + crack sound + break animation every 5 ticks
 
-### Soldier Formation
-- **Activation** - Night time OR guard mode enabled
-- **Positioning** - Soldiers position near their captain
-  - Distance based on soldier ID
-  - Spread around captain in circular pattern
-- **Follow during day** - Disabled during daytime to allow normal following behavior
+### Soldier & Leader Block Breaking (`EntityAICombatBlockBreaking`)
+- Shared by both `EntitySoldierBase` and `EntityLeaderBase`
+- **No whitelist** — breaks any block with hardness ≥ 0 (bedrock with hardness -1 is skipped)
+- Slightly faster than ghouls: `1 / hardness / 20`
+- Same visual feedback pattern (arm swing, crack sound, break animation)
+- Completely separate from `EntityAIWorkTask` (shaft digging) and `EntityAIBreakDoor`
+- Mutex 0 — runs concurrently alongside movement and attack AIs
 
-### Anti-Clumping System
-- **1-block minimum spacing** - Soldiers avoid standing too close together
-- **Low priority** - Only activates when no higher-priority tasks active
-- **Optional** - Can be toggled per soldier
-
----
-
-## AI Behaviors
-
-### Movement AI (Priority Order)
-1. **Swimming** (Priority 0) - Always active, basic water navigation
-2. **Water Escape** (Priority 1) - Exit water to safe positions 2+ blocks from edge
-3. **Captain Guard** (Priority 2) - Captains position around leader
-4. **Soldier Formation** (Priority 3) - Soldiers position near captain
-5. **Horde Avoidance** (Priority 4) - Retreat from large enemy groups
-6. **Retreat to Leader** (Priority 5) - Low health or distance fallback
-7. **Guard Mode Return** (Priority 6) - Leader recall command
-8. **Work Tasks** (Priority 7) - Execute assigned work
-9. **Attack Melee** (Priority 8) - Engage hostile targets
-10. **Eat Food** (Priority 9) - Heal when damaged
-11. **Stay Near Leader** (Priority 11) - Passive 25-block radius
-12. **Wander** (Priority 12) - Disabled during formations
-13. **Avoid Clumping** (Priority 14) - Maintain spacing
-14. **Guard Leader Formation** (Priority 15) - Low-priority formation
-
-### Targeting AI
-1. **Hurt By Target** - Retaliate against attackers
-2. **Nearest Player** - Target hostile players
-3. **Nearest Ghoul** - Target ghoul entities
-
-### Special Behaviors
-- **Captains skip "Stay Near Leader"** - Use dedicated guard formation instead
-- **Wandering disabled in formations** - Prevents interference with positioning
-- **Eat during retreat** - Can consume food while falling back to leader
+### Whitelist Format (`ghoul_breakable_blocks.json`)
+```json
+{
+  "breakable_blocks": [
+    "minecraft:wooden_door",
+    "minecraft:planks",
+    ...
+  ]
+}
+```
+Loaded once at mod pre-init via `GhoulBreakableBlocks.getInstance().load()`.
 
 ---
 
-## Work System
+## Shaft Mining System
 
-### Work Tasks
-- **Building** - Construct with assigned building blocks
-- **Wood Gathering** - Chop trees, 3-second timeout if stuck on log
-- **Food Collection** - Gather food items
+A pre-planned, multi-soldier coordinated digging system.
 
-### Work Inventory
-- **Building blocks** - Type and count (e.g., 100 cobblestone)
-- **Food** - Type and count (e.g., 10 bread)
-- **Weapons** - Assigned weapon with durability tracking
+### Architecture: SCAN → MARK → DISTRIBUTE
 
-### Resource Management
-- **Auto-equip weapons** - Soldiers maintain their assigned weapon
-- **Food consumption** - Heal 4 HP per food item
-- **Inventory persistence** - Resources saved with entity NBT
+**SCAN** — Compute the complete shaft geometry upfront:
+- Staircase stepping downward at configurable depth
+- Every 10 steps: a turn room (N×N horizontal square) before changing direction 90° clockwise
+- Columns starting above holes or liquid are skipped
+- Breadcrumb waypoints stored at shaft entrance + each turn room
+
+**MARK** — Pre-scan every planned block's 6 faces for ores/gravel:
+- Ore positions cached in `shaftToOres` (shaft block → adjacent ores)
+- Ores below shaft floor tracked in `floorFillPositions` for cobblestone backfill
+
+**DISTRIBUTE** — Round-robin columns to soldiers:
+- Each soldier gets a `Deque<BlockPos>` queue
+- Dynamic ore queue (`dynamicOres`) drained before the pre-planned queue
+
+### Per-Soldier Task
+`ShaftDigTask` extends `SingleBlockTask`:
+- Caches current block position and state to survive the break animation
+- Reports completion to `ShaftProject.onBlockBroken()` which pushes adjacent ores dynamically
+- Resolves project reference lazily by UUID
+
+### 5-Second Soldier Check (`tickCheck`)
+Runs every 100 ticks via `IntelligentMobsMod` world tick handler:
+- Checks whether each assigned soldier is inside the shaft (`plannedPositions` O(1) lookup)
+- **Outside + multi-soldier**: hold dig task, navigate to a random inside soldier
+- **Outside + single-soldier**: start 10-second abandon countdown; cancel project if countdown expires
+- **Back inside**: reset countdown, restore `ShaftDigTask`
+- **All soldiers 5+ blocks deep**: seal entrance with `BlockNavSolidGlass` sheet
+
+### Entrance Sealing
+- Horizontal sheet of `BlockNavSolidGlass` at shaft entrance Y, N wide × 4 deep
+- Removed automatically on project `complete()` or `cancel()`
+- Removed when a mining problem is encountered
+
+### Full NBT Persistence
+All ShaftProject state persists across world reloads:
+- Soldier block queues, dynamic ore queues, planned positions, column bases
+- `shaftToOres`, `queuedOres`, `floorFillPositions`, waypoints, ore counts
+- `entranceSealed`, `abandonChecksRemaining`, `firstBreakY`, `stoneCount`
+- On reload, `ShaftDigTask` is re-assigned to each soldier so they resume immediately
+
+---
+
+## Nav Blocks
+
+Two block types for controlling mob pathfinding:
+
+### `BlockNavSolid` (`nav_solid`)
+- Invisible, no collision box, no light opacity
+- `PathNodeType.BLOCKED` — all mobs route around it
+- Explosion-resistant (resistance 6,000,000), instant-break by hand
+- Use case: invisible corridors, barricades
+
+### `BlockNavSolidGlass` (`nav_solid_glass`)
+- Same nav and collision properties as `BlockNavSolid`
+- Renders with a cross/plant model using the vanilla glass texture — visible for debugging
+- Use case: shaft entrance seals (visible during development)
+
+Both blocks are registered with a `ModCreativeTab` entry and obtainable via `/give`.
 
 ---
 
 ## Equipment System
 
-### Weapon System
-- **Auto-equip on spawn** - Soldiers equip assigned weapon automatically
-- **Durability tracking** - Weapons maintain damage value
-- **Enchantment support** - Placeholder for future enchantment system
-- **Unbreakable option** - Can mark weapons as indestructible
+### Weapons
+- Each soldier/leader has an assigned `weapon` (item registry name) with `weaponDurability` and `weaponEnchanted` flag
+- Auto-equip on spawn and after world reload
+- `weaponDrawn` flag forces weapon in main hand regardless of combat state
 
-### Armor System
-- **Captain helmets** - Auto-equip unbreakable golden helmet
-- **Persistent equipment** - Armor survives world reload
+### Tools
+- Assigned `tool` (item registry name) with `toolDurability`
+- Drives break-speed bonus in `EntityAIWorkTask` via `ToolHelper`
+- `ToolHelper` provides tool-type detection (AXE, PICKAXE, SHOVEL, HOE) and material multiplier (wood 1×, stone 2×, iron 3×, diamond 4×, gold 6×)
 
-### Sword Equipment Handler
-- **Mass equipping** - Equip entire clan/squad with swords
-- **Priority system** - Stone sword > wooden sword > stick
-- **Smart distribution** - Only equip unarmed soldiers
+### Armor
+- Captains auto-equip an unbreakable golden helmet on spawn
+- Crude armor (`ItemCrudeArmor`) craftable item type
+
+### Building Materials
+- Each soldier stores a `buildingBlock` (registry name) and `buildingBlockCount`
+- Used by construction work tasks
+
+---
+
+## Parry System
+
+Player-facing defensive mechanic:
+
+- `ItemParrySword` (`crude_sword`) — sword with parry capability
+- `ParryHandler` — server-side: detects incoming melee attacks, applies parry window
+- `ParryClientHandler` — client-side: tracks parry input state
+- `ParryClientState` — syncs parry timing between client and server
+- `PacketParryState` / `PacketSetAttackTicker` — network packets for parry sync
+- `BattleMapOverlay` — client HUD overlay (WIP)
+- `DebugHudOverlay` — client debug display
+
+---
+
+## Items
+
+| Item | Registry Name | Description |
+|---|---|---|
+| `ItemParrySword` | `crude_sword` | Sword with parry window mechanic |
+| `ItemCrudeArmor` | `crude_chestplate` | Basic craftable chestplate |
+
+---
+
+## Persistence
+
+All state survives world save/reload:
+
+### Entity NBT (`EntitySoldierBase` / `EntityLeaderBase`)
+Soldiers persist: clan, soldierID, weapon, tool, food, building materials, captain UUID, squad lists, merge state, `weaponDrawn`, `forceReturn` + target, `leaderAssignedAction` + position
+
+Leaders persist: clan, weapon, tool, food, guard mode, formation captain UUID, `ticksAlive`, `wasDaytime`, `dayNightInitialized`
+
+### World Saved Data (`TaskPersistenceData`)
+Stored in world's `MapStorage` under `intelligent_mobs_tasks`:
+- All active `SingleBlockTask` assignments per soldier UUID
+- All active `ShaftProject` instances with full state (see Shaft Mining)
+
+### ClanManager (`WorldSavedData`)
+- All clans with resources, inventory, relations, technology, members
 
 ---
 
 ## Commands
 
-### Promote Captain
-```
-/promotecaptain <soldier_id>
-```
-- Promotes soldier to captain
-- Auto-assigns unsquadded soldiers to new captain
-- Equips golden helmet
-- Announces promotion to nearby players
-
-### Combat Modifiers
-- Auto-activated by EntityAIProtectMe when hostiles detected
-- Manual toggle commands (implementation varies)
-
----
-
-## Technical Details
-
-### Pathfinding Improvements
-
-#### Water Edge Bobbing Prevention (3 Layers)
-1. **Proactive Escape** - EntityAIGetOutOfWater targets positions 2+ blocks from water
-2. **Fast Detection** - 2-second timeout detects stuck entities
-3. **Smart Recovery** - Actively pathfind away from water when stuck near it
-
-#### Stuck Detection System
-- **Position tracking** - Monitor entity BlockPos every tick
-- **40-tick timeout** - Detect stuck after 2 seconds without movement
-- **Water awareness** - Check if stuck near water (3-block radius)
-- **Active recovery** - Calculate water center and move 4 blocks in opposite direction
-
-#### Dynamic Water Pathfinding
-- **Enable swimming in water** - `setCanSwim(true)` when entity.isInWater()
-- **Disable on land** - `setCanSwim(false)` to avoid water in pathfinding
-- **20% water speed boost** - Applied via attribute modifier
-
-#### Checkpoint Pathfinding
-- **Long-distance navigation** - Break 50+ block paths into checkpoints
-- **Lightweight** - Reduce pathfinding overhead
-- **Intermediate targets** - Navigate to checkpoint, then recalculate
-
-### AI Mutex System
-
-#### Mutex Bits Explained
-- **Mutex 0** - No conflicts, can run concurrently with all other AI
-- **Mutex 1** - Movement only, conflicts with other movement AI
-- **Mutex 3** - Movement + looking (1 + 2), used by attack/work AI
-
-#### Concurrent Attack Design
-All positioning/retreat/formation AI use **mutex 0** to allow concurrent attack execution:
-- EntityAICaptainGuardLeader (mutex 0)
-- EntityAISoldierFormation (mutex 0)
-- EntityAILeaderRetreat (mutex 0)
-- EntityAIGuardModeReturn (mutex 0)
-- EntityAIHordeAvoidance (mutex 0)
-- EntityAIRetreatToLeader (mutex 0)
-- EntityAIGuardLeaderFormation (mutex 0)
-- EntityAIAvoidClumping (mutex 0)
-- EntityAIGetOutOfWater (mutex 0)
-
-This allows entities to:
-- Attack while retreating
-- Attack while in formation
-- Attack while avoiding clumps
-- Attack while escaping water
-
-### Captain Positioning Math
-
-Captains position relative to leader's facing direction:
-```java
-double relativeAngle = 90.0D + soldierID * 180.0D;
-double totalAngle = Math.toRadians(leader.rotationYaw + relativeAngle);
-double offsetX = -Math.sin(totalAngle) * GUARD_DISTANCE;
-double offsetZ = Math.cos(totalAngle) * GUARD_DISTANCE;
-```
-
-- **Captain 0**: relativeAngle = 90° → Right side
-- **Captain 1**: relativeAngle = 270° → Left side
-- **Captain 2**: relativeAngle = 450° (= 90°) → Cycles back
-
-### Performance Optimizations
-
-#### Periodic Checks
-- Horde detection: Every 30 ticks (1.5 seconds)
-- Stay near leader: Every 100 ticks (5 seconds)
-- Stuck detection: Every tick (but only tracks position)
-- Water escape: Every 10 ticks (0.5 seconds)
-
-#### Lightweight Algorithms
-- **AABB queries** - Fast entity proximity checks
-- **Distance squared** - Avoid expensive sqrt() when possible
-- **Early returns** - Skip expensive checks when conditions not met
-- **Cooldown timers** - Prevent excessive recalculation
-
-#### Memory Management
-- **Entity list copies** - Prevent ConcurrentModificationException
-- **Null checks** - Handle entity unload gracefully
-- **Path caching** - Reuse navigation paths when possible
+| Command | Description |
+|---|---|
+| `/clan list` | List all clans |
+| `/clan info <name>` | Clan details (resources, population, members) |
+| `/clan create <name>` | Create a new clan |
+| `/clan delete <name>` | Delete a clan |
+| `/clan join <name>` | Assign nearby entity to clan |
+| `/spawnsoldier <clan> [type]` | Spawn a soldier for a clan |
+| `/spawnleader <clan> [type]` | Spawn a leader for a clan |
+| `/promotecaptain <soldierID>` | Promote soldier to captain; auto-assigns unassigned soldiers |
+| `/order <clan> <action> [args]` | Issue orders to all soldiers in a clan |
+| `/nightorders <clan> <action>` | Set orders to execute automatically at night |
+| `/task <soldierID> <taskType> [args]` | Assign a specific work task to a soldier |
+| `/digshaft <clan> <x> <y> <z> <direction> <depth>` | Start a shaft mining project |
+| `/leaderguardmode <clan> <on/off>` | Toggle leader guard mode (forces formations) |
+| `/clanresource <clan> <resource> <amount>` | Set a clan resource value |
+| `/soldiersettings <soldierID> <setting> <value>` | Configure soldier settings (hordeMode, weaponDrawn, etc.) |
+| `/debug state <clan>` | Dump all soldier states (role, position, path, task, orders) to server log |
+| `/debug leader <clan>` | Debug leader pathfinding state |
 
 ---
 
-## Entity Attributes
+## Build
 
-### Base Stats (EntitySoldierBase)
-- **Max Health**: 20 HP (10 hearts)
-- **Movement Speed**: 0.253 (10% faster than zombie's 0.23)
-- **Attack Damage**: 3.0 (1.5 hearts)
-- **Armor**: 2.0 (1 armor point)
-- **Follow Range**: 35 blocks
-- **Experience Value**: 5 XP
-
-### Movement Speed Modifiers
-- **Base**: 0.253 (10% increase over vanilla zombie)
-- **In Water**: +20% (0.303 total)
-- **Formations/Retreat**: 1.0x multiplier (matches base speed)
-- **Water Escape**: 1.2x multiplier (faster escape)
-
----
-
-## Known Behaviors
-
-### Formation Activation
-Formations (captain guard + soldier formation) activate when:
-```java
-leader.isGuardMode() || !world.isDaytime()
-```
-- **Night time (0-12000 ticks)**: Formations active
-- **Day time (12000-24000 ticks)**: Formations inactive, soldiers follow normally
-- **Guard mode enabled**: Formations always active
-
-### Chat Announcements
-Leaders send chat messages to nearby players (64 blocks) for:
-- Horde detection: "Horde detected! X enemies nearby. Fall back!"
-- Combat mode activation: "Arm yourselves! X soldiers equipped."
-- Promotion: "Soldier X promoted to captain! Y soldiers auto-assigned."
-
-### Edge Cases
-- **Soldiers stuck in water**: Send chat message after 20 seconds
-- **Wood chopping timeout**: Move to next tree after 3 seconds
-- **No valid land position**: EntityAIGetOutOfWater won't activate
-- **Captain without squad**: Still positions around leader normally
-
----
-
-## Files Reference
-
-### Core Entity Classes
-- `EntitySoldierBase.java` - Base soldier entity with all AI tasks
-- `EntityLeaderBase.java` - Leader entity (extends EntityMob)
-- `EntityGhoul.java` - Enemy entity type
-
-### AI Tasks
-- `EntityAIAttackMeleeExtended.java` - Extended reach melee combat
-- `EntityAICaptainGuardLeader.java` - Captain formation positioning
-- `EntityAISoldierFormation.java` - Soldier formation positioning
-- `EntityAIHordeAvoidance.java` - Retreat from large enemy groups
-- `EntityAIRetreatToLeader.java` - Low health/distance fallback
-- `EntityAIGuardModeReturn.java` - Leader recall command
-- `EntityAIStayNearLeader.java` - Passive proximity maintenance
-- `EntityAIGetOutOfWater.java` - Water escape behavior
-- `EntityAIWanderConditional.java` - Formation-aware wandering
-- `EntityAIAvoidClumping.java` - Spacing maintenance
-- `EntityAIGuardLeaderFormation.java` - Low-priority formation
-- `EntityAIProtectMe.java` - Combat modifier auto-activation
-- `EntityAIGatherWood.java` - Tree chopping with timeout
-- `EntityAIEatFood.java` - Healing via food consumption
-- `EntityAIWorkTask.java` - Work order execution
-
-### Support Classes
-- `PathfindingHelper.java` - Checkpoint pathfinding utilities
-- `SwordEquipmentHandler.java` - Mass weapon equipping
-- `ClanManager.java` - Clan data management
-- `Clan.java` - Clan data structure
-
-### Commands
-- `CommandPromoteCaptain.java` - Captain promotion with auto-squad
-
-### Documentation
-- `COMBAT_MODIFIERS.md` - Combat modifier system reference
-- `README.md` - This file
-
----
-
-## Version Information
-
-- **Minecraft Version**: 1.12.2
-- **Forge Version**: 14.23.5.2768
-- **MCP Mappings**: stable_39
-- **ForgeGradle**: 2.3.4
-
----
-
-## Development Notes
-
-### Recent Improvements (Latest Session)
-1. **Fixed captain spinning** - Captains skip EntityAIStayNearLeader
-2. **Fixed water edge bobbing** - 3-layer prevention system
-3. **Fixed attack blocking** - All positioning AI now use mutex 0
-4. **Fixed horde attack** - EntityAIHordeAvoidance mutex 0
-5. **Improved stuck detection** - 2-second timeout with smart recovery
-6. **Added water escape AI** - Priority 1, pathfind 2+ blocks from water
-
-### Build Notes
 ```bash
-./gradlew build          # Compile and build JAR
-./gradlew runClient      # Test in development environment
-./gradlew setupDecompWorkspace  # Setup workspace
+./gradlew build          # Compile and build JAR → build/libs/
+./gradlew runClient      # Launch game client for testing
+./gradlew setupDecompWorkspace  # First-time workspace setup
 ```
 
----
-
-## Future Enhancements
-
-### Potential Features
-- Enchantment system for weapons
-- Advanced squad tactics (flanking, pincer movements)
-- Ranged combat AI
-- Building construction AI improvements
-- Resource gathering optimization
-- Leader combat AI (currently basic)
-- Dynamic difficulty scaling
-- Faction relationships
-- Territory control
-
-### Performance Targets
-- Support 100+ soldiers per clan
-- Minimal TPS impact
-- Efficient pathfinding at scale
-- Memory-efficient entity tracking
+Requires **Java 8 64-bit** (JDK, not JRE). Tested with Adoptium Temurin 8.
 
 ---
 
-## Credits
-
-Developed for Minecraft 1.12.2 using Forge modding framework.
-
-Built with assistance from Claude (Anthropic AI) for AI behavior design and optimization.
-
----
-
-**Last Updated**: February 2026
+**Last Updated**: March 2026

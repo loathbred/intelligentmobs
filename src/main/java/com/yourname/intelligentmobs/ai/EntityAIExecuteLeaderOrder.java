@@ -45,12 +45,16 @@ public class EntityAIExecuteLeaderOrder extends EntityAIBase {
 
     @Override
     public boolean shouldExecute() {
+        // Merged sub-captains follow their effective captain via EntityAISoldierFormation.
+        // Running both AIs simultaneously causes conflicting navigator calls every tick.
+        if (soldier.isMergedCaptain()) return false;
         return soldier.getLeaderAssignedPosition() != null
             && isNavigableAction(soldier.getLeaderAssignedAction());
     }
 
     @Override
     public boolean shouldContinueExecuting() {
+        if (soldier.isMergedCaptain()) return false;
         return soldier.getLeaderAssignedPosition() != null
             && isNavigableAction(soldier.getLeaderAssignedAction());
     }

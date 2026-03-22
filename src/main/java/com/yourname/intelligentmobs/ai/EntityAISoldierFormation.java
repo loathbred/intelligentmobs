@@ -147,13 +147,9 @@ public class EntityAISoldierFormation extends EntityAIBase {
     @Override
     public void startExecuting() {
         EntitySoldierBase captain = soldier.getCaptain();
-        if (captain != null && targetPos != null) {
-            soldier.getNavigator().tryMoveToXYZ(
-                targetPos.getX(),
-                targetPos.getY(),
-                targetPos.getZ(),
-                1.0D
-            );
+        if (captain != null) {
+            BlockPos nav = getOffsetNavTarget(captain);
+            soldier.getNavigator().tryMoveToXYZ(nav.getX() + 0.5, nav.getY(), nav.getZ() + 0.5, 1.0D);
         }
     }
 
@@ -175,17 +171,36 @@ public class EntityAISoldierFormation extends EntityAIBase {
         EntitySoldierBase captain = soldier.getCaptain();
         if (captain == null) return;
 
-        // Update target position to captain's current location
-        targetPos = captain.getPosition();
-
-        // Navigate back to captain
-        soldier.getNavigator().tryMoveToXYZ(targetPos.getX(), targetPos.getY(), targetPos.getZ(), 1.0D);
+        // Re-issue navigation every 10 ticks to avoid stale paths without spamming every tick
+        if (recheckTimer % 10 == 0) {
+            BlockPos nav = getOffsetNavTarget(captain);
+            soldier.getNavigator().tryMoveToXYZ(nav.getX() + 0.5, nav.getY(), nav.getZ() + 0.5, 1.0D);
+            targetPos = nav;
+        }
 
         // Keep looking at attack target while returning to formation
         EntityLivingBase attackTarget = soldier.getAttackTarget();
         if (attackTarget != null) {
             soldier.getLookHelper().setLookPositionWithEntity(attackTarget, 30.0F, 30.0F);
         }
+    }
+
+    /**
+     * Returns a nav target 1.5 blocks away from the captain in the direction the soldier
+     * is currently approaching from. This prevents soldiers on the same captain from all
+     * pathing to the exact same block, which causes them to block each other and lock up.
+     */
+    private BlockPos getOffsetNavTarget(EntitySoldierBase captain) {
+        double dx = soldier.posX - captain.posX;
+        double dz = soldier.posZ - captain.posZ;
+        double dist = Math.sqrt(dx * dx + dz * dz);
+        if (dist < 0.5) {
+            // Soldier is basically on top of captain — use raw captain position
+            return captain.getPosition();
+        }
+        double nx = dx / dist;
+        double nz = dz / dist;
+        return new BlockPos(captain.posX + nx * 1.5, captain.posY, captain.posZ + nz * 1.5);
     }
 
     @Override

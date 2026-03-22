@@ -16,7 +16,9 @@
       "Bash(find ~/.gradle -name forgeSrc*.jar)",
       "Read(//c/tmp/**)",
       "Bash(jar xf:*)",
-      "Bash(head -5 grep \"ticksSinceLastSwing\\\\|184617\" /c/Users/alice/.gradle/caches/minecraft/de/oceanlabs/mcp/mcp_stable/39/fields.csv)"
+      "Bash(head -5 grep \"ticksSinceLastSwing\\\\|184617\" /c/Users/alice/.gradle/caches/minecraft/de/oceanlabs/mcp/mcp_stable/39/fields.csv)",
+      "Read(//c/Program Files/**)",
+      "Read(//c/Users/tyler/.gradle/caches//**)"
     ]
   }
 }

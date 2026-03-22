@@ -1,6 +1,7 @@
 package com.yourname.intelligentmobs.entity;
 
 import com.yourname.intelligentmobs.ai.EntityAIAttackMeleeExtended;
+import com.yourname.intelligentmobs.ai.EntityAICombatBlockBreaking;
 import com.yourname.intelligentmobs.ai.EntityAICombatHeal;
 import com.yourname.intelligentmobs.ai.EntityAIRetreat;
 import com.yourname.intelligentmobs.ai.EntityAIEatFood;
@@ -120,6 +121,9 @@ public abstract class EntitySoldierBase extends EntityMob {
 
         // Priority 3: Combat heal (flee + eat when damaged below 50%; suppressed during retreat)
         this.tasks.addTask(3, new EntityAICombatHeal(this));
+
+        // Priority 5: Combat block breaking (break any obstructing block when chasing target)
+        this.tasks.addTask(5, new EntityAICombatBlockBreaking(this));
 
         // Priority 8: Work tasks (orders supersede combat)
         this.tasks.addTask(8, new EntityAIWorkTask(this));
@@ -463,6 +467,11 @@ public abstract class EntitySoldierBase extends EntityMob {
         this.captainUUID = effectiveCaptain.getUniqueID();
         this.isMergedCaptain = true;
         effectiveCaptain.addMergedSubCaptain(this.getUniqueID());
+        // Clear any stale leader order — merged sub-captains are directed by
+        // EntityAISoldierFormation toward the effective captain, not by EntityAIExecuteLeaderOrder.
+        // Leaving a stale action causes both AIs to issue conflicting navigator calls every tick.
+        this.leaderAssignedPosition = null;
+        this.leaderAssignedAction = null;
     }
 
     /**
@@ -730,6 +739,25 @@ public abstract class EntitySoldierBase extends EntityMob {
         } else {
             this.mergedSubCaptains = new java.util.ArrayList<>();
         }
+        // Battle orders
+        this.weaponDrawn = compound.getBoolean("WeaponDrawn");
+        this.forceReturn = compound.getBoolean("ForceReturn");
+        if (this.forceReturn && compound.hasKey("ForceReturnX")) {
+            this.forceReturnTarget = new BlockPos(
+                compound.getInteger("ForceReturnX"),
+                compound.getInteger("ForceReturnY"),
+                compound.getInteger("ForceReturnZ"));
+        }
+        if (compound.hasKey("LeaderAction")) {
+            try { this.leaderAssignedAction = LeaderAction.valueOf(compound.getString("LeaderAction")); }
+            catch (IllegalArgumentException ignored) {}
+        }
+        if (compound.hasKey("LeaderPosX")) {
+            this.leaderAssignedPosition = new BlockPos(
+                compound.getInteger("LeaderPosX"),
+                compound.getInteger("LeaderPosY"),
+                compound.getInteger("LeaderPosZ"));
+        }
         // Note: lastHitWhileEatingTime and isEatingDuringRetreat are runtime-only, not persisted
         updateCustomName();
     }
@@ -786,6 +814,22 @@ public abstract class EntitySoldierBase extends EntityMob {
                 arr[i * 4 + 3] = (int) uuid.getLeastSignificantBits();
             }
             compound.setIntArray("MergedSubCaptains", arr);
+        }
+        // Battle orders
+        compound.setBoolean("WeaponDrawn", this.weaponDrawn);
+        compound.setBoolean("ForceReturn", this.forceReturn);
+        if (this.forceReturnTarget != null) {
+            compound.setInteger("ForceReturnX", this.forceReturnTarget.getX());
+            compound.setInteger("ForceReturnY", this.forceReturnTarget.getY());
+            compound.setInteger("ForceReturnZ", this.forceReturnTarget.getZ());
+        }
+        if (this.leaderAssignedAction != null) {
+            compound.setString("LeaderAction", this.leaderAssignedAction.name());
+        }
+        if (this.leaderAssignedPosition != null) {
+            compound.setInteger("LeaderPosX", this.leaderAssignedPosition.getX());
+            compound.setInteger("LeaderPosY", this.leaderAssignedPosition.getY());
+            compound.setInteger("LeaderPosZ", this.leaderAssignedPosition.getZ());
         }
     }
 

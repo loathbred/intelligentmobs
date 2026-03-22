@@ -22,6 +22,11 @@ import java.util.UUID;
 public class TaskPersistenceData extends WorldSavedData {
     private static final String DATA_NAME = "intelligent_mobs_tasks";
 
+    /** World reference set by get(World) — needed for ShaftProject deserialization and save. */
+    private World world;
+    /** Raw shaft-project NBT deferred until world reference is available. */
+    private NBTTagList pendingShaftProjects = null;
+
     public TaskPersistenceData() {
         super(DATA_NAME);
     }
@@ -41,6 +46,11 @@ public class TaskPersistenceData extends WorldSavedData {
             }
         }
 
+        // Defer ShaftProject loading until world reference is available (set in get())
+        if (nbt.hasKey("ShaftProjects", Constants.NBT.TAG_LIST)) {
+            pendingShaftProjects = nbt.getTagList("ShaftProjects", Constants.NBT.TAG_COMPOUND);
+        }
+
         IntelligentMobsMod.logger.info("Loaded task persistence data");
     }
 
@@ -56,6 +66,19 @@ public class TaskPersistenceData extends WorldSavedData {
         nbt.setTag("SingleBlockTasks", taskList);
 
         IntelligentMobsMod.logger.info("Saved " + taskList.tagCount() + " tasks to persistence data");
+
+        // Save ShaftProjects
+        NBTTagList projectList = new NBTTagList();
+        for (ShaftProject project : ShaftProject.getActiveProjects().values()) {
+            if (project.getWorld() == world) {
+                projectList.appendTag(project.writeToNBT());
+            }
+        }
+        nbt.setTag("ShaftProjects", projectList);
+        if (projectList.tagCount() > 0) {
+            IntelligentMobsMod.logger.info("Saved " + projectList.tagCount() + " shaft projects");
+        }
+
         return nbt;
     }
 
@@ -159,7 +182,34 @@ public class TaskPersistenceData extends WorldSavedData {
             storage.setData(DATA_NAME, instance);
         }
 
+        instance.world = world;
+        instance.finalizeLoad();
         return instance;
+    }
+
+    /**
+     * Called after world reference is set.
+     * Deserializes any pending ShaftProject NBT that was deferred from readFromNBT.
+     */
+    private void finalizeLoad() {
+        if (pendingShaftProjects == null) return;
+        int loaded = 0;
+        for (int i = 0; i < pendingShaftProjects.tagCount(); i++) {
+            NBTTagCompound projectTag = pendingShaftProjects.getCompoundTagAt(i);
+            ShaftProject project = ShaftProject.readFromNBT(projectTag, world);
+            if (project != null) {
+                // Re-assign ShaftDigTask to each soldier so EntityAIWorkTask picks up where it left off
+                for (java.util.UUID soldierUUID : project.getSoldierUUIDs()) {
+                    SingleBlockTask.assignTask(soldierUUID,
+                        new ShaftDigTask(project.getProjectId(), soldierUUID));
+                }
+                loaded++;
+            }
+        }
+        if (loaded > 0) {
+            IntelligentMobsMod.logger.info("[TaskPersistenceData] Restored " + loaded + " shaft projects");
+        }
+        pendingShaftProjects = null;
     }
 
     /**

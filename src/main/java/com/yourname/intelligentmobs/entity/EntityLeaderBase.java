@@ -2,6 +2,7 @@ package com.yourname.intelligentmobs.entity;
 
 import com.yourname.intelligentmobs.IntelligentMobsMod;
 import com.yourname.intelligentmobs.ai.EntityAIAttackMeleeExtended;
+import com.yourname.intelligentmobs.ai.EntityAICombatBlockBreaking;
 import com.yourname.intelligentmobs.battle.LeaderBattleManager;
 import com.yourname.intelligentmobs.ai.EntityAICombatHealLeader;
 import com.yourname.intelligentmobs.ai.EntityAIDebugPathfinding;
@@ -103,6 +104,7 @@ public abstract class EntityLeaderBase extends EntityMob {
         this.tasks.addTask(1,  this.debugPathfindingAI); // Debug pathfinding (highest priority after swimming)
         this.tasks.addTask(2,  new EntityAILeaderFormation(this)); // Follow captain with most soldiers
         this.tasks.addTask(4,  new EntityAICombatHealLeader(this)); // Combat heal: flee + eat after melee hit
+        this.tasks.addTask(5,  new EntityAICombatBlockBreaking(this)); // Break any obstructing block when chasing
         this.tasks.addTask(6,  new EntityAIBreakDoor(this));
         this.tasks.addTask(7,  new EntityAIAttackMeleeExtended(this, 1.0D, false)); // Attack with extended reach
         this.tasks.addTask(8,  new EntityAIEatFoodLeader(this)); // Passive eat (out of combat only)
@@ -472,6 +474,16 @@ public abstract class EntityLeaderBase extends EntityMob {
         if (compound.hasKey("GuardMode")) {
             this.guardMode = compound.getBoolean("GuardMode");
         }
+        if (compound.hasKey("TicksAlive")) {
+            this.ticksAlive = compound.getInteger("TicksAlive");
+        }
+        if (compound.hasKey("DayNightInitialized")) {
+            this.dayNightInitialized = compound.getBoolean("DayNightInitialized");
+            this.wasDaytime = compound.getBoolean("WasDaytime");
+        }
+        if (compound.hasKey("FormationCaptainUUIDMost")) {
+            this.formationCaptainUUID = compound.getUniqueId("FormationCaptainUUID");
+        }
     }
 
     @Override
@@ -494,6 +506,12 @@ public abstract class EntityLeaderBase extends EntityMob {
         }
         compound.setInteger("ToolDurability", this.toolDurability);
         compound.setBoolean("GuardMode", this.guardMode);
+        compound.setInteger("TicksAlive", this.ticksAlive);
+        compound.setBoolean("WasDaytime", this.wasDaytime);
+        compound.setBoolean("DayNightInitialized", this.dayNightInitialized);
+        if (this.formationCaptainUUID != null) {
+            compound.setUniqueId("FormationCaptainUUID", this.formationCaptainUUID);
+        }
     }
 
     @Nullable

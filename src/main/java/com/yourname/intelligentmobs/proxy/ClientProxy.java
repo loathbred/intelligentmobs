@@ -1,6 +1,7 @@
 package com.yourname.intelligentmobs.proxy;
 
 import com.yourname.intelligentmobs.block.BlockNavSolid;
+import com.yourname.intelligentmobs.block.BlockNavSolidGlass;
 import com.yourname.intelligentmobs.client.BattleMapOverlay;
 import com.yourname.intelligentmobs.client.DebugHudOverlay;
 import com.yourname.intelligentmobs.client.ParryClientState;
@@ -63,6 +64,9 @@ public class ClientProxy extends CommonProxy {
         ModelLoader.setCustomModelResourceLocation(
             Item.getItemFromBlock(BlockNavSolid.INSTANCE), 0,
             new ModelResourceLocation(BlockNavSolid.INSTANCE.getRegistryName(), "inventory"));
+        ModelLoader.setCustomModelResourceLocation(
+            Item.getItemFromBlock(BlockNavSolidGlass.INSTANCE), 0,
+            new ModelResourceLocation(BlockNavSolidGlass.INSTANCE.getRegistryName(), "inventory"));
     }
 
     @Override

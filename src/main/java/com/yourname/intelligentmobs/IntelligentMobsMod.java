@@ -1,6 +1,8 @@
 package com.yourname.intelligentmobs;
 
+import com.yourname.intelligentmobs.ai.GhoulBreakableBlocks;
 import com.yourname.intelligentmobs.block.BlockNavSolid;
+import com.yourname.intelligentmobs.block.BlockNavSolidGlass;
 import com.yourname.intelligentmobs.command.CommandClan;
 import com.yourname.intelligentmobs.item.ItemCrudeArmor;
 import com.yourname.intelligentmobs.command.CommandClanResource;
@@ -16,6 +18,7 @@ import com.yourname.intelligentmobs.command.CommandSpawnSoldier;
 import com.yourname.intelligentmobs.command.CommandTask;
 import com.yourname.intelligentmobs.entity.*;
 import com.yourname.intelligentmobs.handler.NightSettingsHandler;
+import com.yourname.intelligentmobs.task.ShaftProject;
 import com.yourname.intelligentmobs.network.PacketHandler;
 import com.yourname.intelligentmobs.handler.SpawnEventHandler;
 import com.yourname.intelligentmobs.handler.SwordEquipmentHandler;
@@ -83,6 +86,11 @@ public class IntelligentMobsMod {
         BlockNavSolid.INSTANCE.setRegistryName(new ResourceLocation(MODID, "nav_solid"))
                                .setTranslationKey("nav_solid")
                                .setCreativeTab(ModCreativeTab.TAB);
+        BlockNavSolidGlass.INSTANCE.setRegistryName(new ResourceLocation(MODID, "nav_solid_glass"))
+                                    .setTranslationKey("nav_solid_glass")
+                                    .setCreativeTab(ModCreativeTab.TAB);
+
+        GhoulBreakableBlocks.getInstance().load();
 
         proxy.preInit(event);
     }
@@ -124,7 +132,8 @@ public class IntelligentMobsMod {
         @SubscribeEvent
         public static void registerBlocks(RegistryEvent.Register<Block> event) {
             event.getRegistry().registerAll(
-                BlockNavSolid.INSTANCE
+                BlockNavSolid.INSTANCE,
+                BlockNavSolidGlass.INSTANCE
             );
         }
 
@@ -137,10 +146,16 @@ public class IntelligentMobsMod {
             navSolidItem.setRegistryName(BlockNavSolid.INSTANCE.getRegistryName());
             navSolidItem.setCreativeTab(ModCreativeTab.TAB);
 
+            // ItemBlock for BlockNavSolidGlass
+            ItemBlock navSolidGlassItem = new ItemBlock(BlockNavSolidGlass.INSTANCE);
+            navSolidGlassItem.setRegistryName(BlockNavSolidGlass.INSTANCE.getRegistryName());
+            navSolidGlassItem.setCreativeTab(ModCreativeTab.TAB);
+
             event.getRegistry().registerAll(
                 ItemCrudeArmor.CHESTPLATE,
                 com.yourname.intelligentmobs.item.ItemParrySword.CRUDE_SWORD,
-                navSolidItem
+                navSolidItem,
+                navSolidGlassItem
             );
         }
 
@@ -163,6 +178,11 @@ public class IntelligentMobsMod {
                 // Auto-enable/disable night settings (check every 2 seconds)
                 if (event.world.getTotalWorldTime() % 40 == 0) {
                     NightSettingsHandler.updateSettings(event.world);
+                }
+
+                // Shaft project: check soldier positions every 5 seconds
+                if (event.world.getTotalWorldTime() % 100 == 0) {
+                    ShaftProject.tickAllProjects(event.world);
                 }
             }
         }

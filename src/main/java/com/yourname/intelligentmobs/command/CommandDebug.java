@@ -39,7 +39,7 @@ public class CommandDebug extends CommandBase {
 
     @Override
     public String getUsage(ICommandSender sender) {
-        return "/debug <leader|marktrees> <clan> [args...]";
+        return "/debug <leader|marktrees|state> <clan> [args...]";
     }
 
     @Override
@@ -59,6 +59,7 @@ public class CommandDebug extends CommandBase {
             case "leader":    doLeader(sender, args);    break;
             case "marktrees": doMarkTrees(sender, args); break;
             case "digshaft":  doDigShaft(sender, args);  break;
+            case "state":     doState(sender, args);     break;
             default:
                 sender.sendMessage(new TextComponentString(
                     TextFormatting.RED + "Unknown subcommand: " + args[0]));
@@ -388,6 +389,118 @@ public class CommandDebug extends CommandBase {
     }
 
     // -------------------------------------------------------------------------
+    // /debug state <clan>  — dump full soldier state to server log
+    // -------------------------------------------------------------------------
+
+    private void doState(ICommandSender sender, String[] args) {
+        if (args.length < 2) {
+            sender.sendMessage(new TextComponentString(
+                TextFormatting.RED + "Usage: /debug state <clan>"));
+            return;
+        }
+
+        String clanName = args[1];
+        World  world    = sender.getEntityWorld();
+
+        Clan clan = ClanManager.get(world).getClan(clanName);
+        if (clan == null) {
+            sender.sendMessage(new TextComponentString(
+                TextFormatting.RED + "Clan not found: " + clanName));
+            return;
+        }
+
+        IntelligentMobsMod.logger.info("========== /debug state " + clanName + " ==========");
+
+        // Build a UUID→entity map for quick lookups
+        java.util.Map<java.util.UUID, EntitySoldierBase> loaded = new java.util.HashMap<>();
+        for (Entity e : world.loadedEntityList) {
+            if (e instanceof EntitySoldierBase &&
+                    clan.getSoldiers().contains(e.getUniqueID())) {
+                loaded.put(e.getUniqueID(), (EntitySoldierBase) e);
+            }
+        }
+
+        IntelligentMobsMod.logger.info("Clan: " + clanName +
+            "  registered soldiers: " + clan.getSoldiers().size() +
+            "  loaded: " + loaded.size());
+
+        int idx = 0;
+        for (java.util.UUID uuid : clan.getSoldiers()) {
+            EntitySoldierBase s = loaded.get(uuid);
+            String shortUUID = uuid.toString().substring(uuid.toString().length() - 8);
+
+            if (s == null) {
+                IntelligentMobsMod.logger.info("[" + idx + "] UUID=..." + shortUUID + " NOT LOADED");
+                idx++;
+                continue;
+            }
+
+            // --- Basic identity ---
+            String role = s.isCaptain() ? "CAPTAIN" : "SOLDIER";
+            String captainStr = "none";
+            if (s.getCaptainUUID() != null) {
+                String cShort = s.getCaptainUUID().toString();
+                cShort = cShort.substring(cShort.length() - 8);
+                EntitySoldierBase cap = loaded.get(s.getCaptainUUID());
+                captainStr = "..." + cShort + (cap != null ? " (loaded)" : " (not loaded)");
+            }
+
+            // --- Position & navigator ---
+            BlockPos pos = s.getPosition();
+            net.minecraft.pathfinding.PathNavigate nav = s.getNavigator();
+            boolean hasPath   = nav.getPath() != null && !nav.getPath().isFinished();
+            boolean noProgress = nav.getPath() != null && nav.getPath().isFinished();
+
+            // --- Task ---
+            SingleBlockTask task = SingleBlockTask.getTaskForSoldier(uuid);
+            String taskStr = "none";
+            if (task != null) {
+                String type = task.getTaskType() == SingleBlockTask.TASK_TYPE_GOTO    ? "GOTO"
+                            : task.getTaskType() == SingleBlockTask.TASK_TYPE_TREE    ? "TREE"
+                            : "BREAK";
+                BlockPos tp = task.getPosition();
+                taskStr = type + (tp != null ? "@" + tp : "@null") +
+                          (task.isCompleted() ? " [DONE]" : "");
+            }
+
+            // --- Leader assignment ---
+            com.yourname.intelligentmobs.battle.LeaderAction la = s.getLeaderAssignedAction();
+            BlockPos lp = s.getLeaderAssignedPosition();
+            String leaderStr = la != null ? la.toString() + (lp != null ? "@" + lp : "") : "none";
+
+            // --- Force-return ---
+            String frStr = s.isForceReturn()
+                ? "YES target=" + s.getForceReturnTarget() : "no";
+
+            // --- Squad (captains only) ---
+            String squadStr = "";
+            if (s.isCaptain()) {
+                java.util.List<java.util.UUID> squad = s.getSquadSoldiers();
+                squadStr = "  squad=" + (squad != null ? squad.size() : 0) + " soldiers";
+            }
+
+            IntelligentMobsMod.logger.info(
+                "[" + idx + "] " + role + " ..." + shortUUID +
+                "  pos=" + pos.getX() + "," + pos.getY() + "," + pos.getZ() +
+                "  captain=" + captainStr +
+                "  path=" + (hasPath ? "ACTIVE" : noProgress ? "FINISHED" : "NONE") +
+                "  task=" + taskStr +
+                "  leaderOrder=" + leaderStr +
+                "  forceReturn=" + frStr +
+                squadStr
+            );
+
+            idx++;
+        }
+
+        IntelligentMobsMod.logger.info("========== end state ==========");
+
+        sender.sendMessage(new TextComponentString(
+            TextFormatting.GREEN + "Dumped state of " + loaded.size() + "/" +
+            clan.getSoldiers().size() + " soldiers to server log."));
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
 
@@ -421,6 +534,9 @@ public class CommandDebug extends CommandBase {
         sender.sendMessage(new TextComponentString(
             TextFormatting.YELLOW + "  /debug digshaft <clan> <depth> here|<x y z> <direction> <soldiers>" +
             TextFormatting.GRAY  + " — preview shaft plan (solid glass=shaft, pane=ore, one color per soldier)"));
+        sender.sendMessage(new TextComponentString(
+            TextFormatting.YELLOW + "  /debug state <clan>" +
+            TextFormatting.GRAY  + " — dump full soldier state (pos, task, path, leaderOrder, forceReturn) to server log"));
     }
 
     // -------------------------------------------------------------------------

@@ -1,8 +1,13 @@
 package com.yourname.intelligentmobs.task;
 
 import com.yourname.intelligentmobs.IntelligentMobsMod;
+import com.yourname.intelligentmobs.block.BlockNavSolidGlass;
 import com.yourname.intelligentmobs.clan.Clan;
 import com.yourname.intelligentmobs.entity.EntitySoldierBase;
+import com.yourname.intelligentmobs.handler.ClanManager;
+import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.nbt.NBTTagList;
+import net.minecraftforge.common.util.Constants;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockStainedGlass;
 import net.minecraft.block.material.Material;
@@ -79,6 +84,14 @@ public class ShaftProject {
     private final List<BlockPos> waypoints = new ArrayList<>();
 
     private boolean isActive;
+
+    // Whether the entrance has been sealed with nav-glass blocks
+    private boolean entranceSealed = false;
+
+    // For single-soldier projects: counts down (in tickCheck calls) after the soldier
+    // is first detected outside. Cancels the project when it reaches zero.
+    // -1 = not counting.
+    private int abandonChecksRemaining = -1;
 
     // Y level of the first block actually broken — set on first onBlockBroken call
     private int firstBreakY = -1;
@@ -554,6 +567,7 @@ public class ShaftProject {
         }
         IntelligentMobsMod.logger.info(log.toString());
 
+        removeSeal();
         announceToPlayers("Shaft digging completed! Reached target depth.", TextFormatting.GREEN);
         returnSoldiersToSurface();
         activeProjects.remove(projectId);
@@ -564,9 +578,38 @@ public class ShaftProject {
         isActive = false;
 
         IntelligentMobsMod.logger.info("Shaft project cancelled: " + reason);
+        removeSeal();
         announceToPlayers("Shaft digging stopped: " + reason, TextFormatting.YELLOW);
         returnSoldiersToSurface();
         activeProjects.remove(projectId);
+    }
+
+    /**
+     * Removes all nav-glass blocks that were placed as the entrance seal.
+     * Called on project completion and cancellation so soldiers can exit freely.
+     */
+    private void removeSeal() {
+        if (!entranceSealed) return;
+        EnumFacing perp = direction.rotateY();
+        int sealY = startPos.getY();
+        int n = soldierUUIDs.size();
+        int removed = 0;
+
+        for (int di = 0; di < 4; di++) {
+            for (int ci = 0; ci < n; ci++) {
+                BlockPos sealPos = new BlockPos(startPos.getX(), sealY, startPos.getZ())
+                    .offset(direction, di)
+                    .offset(perp, ci);
+                if (world.getBlockState(sealPos).getBlock() == BlockNavSolidGlass.INSTANCE) {
+                    world.setBlockState(sealPos,
+                        net.minecraft.init.Blocks.AIR.getDefaultState());
+                    removed++;
+                }
+            }
+        }
+
+        entranceSealed = false;
+        IntelligentMobsMod.logger.info("Shaft entrance seal removed (" + removed + " blocks).");
     }
 
     private void returnSoldiersToSurface() {
@@ -754,5 +797,400 @@ public class ShaftProject {
 
     public static Collection<ShaftProject> getAllProjects() {
         return Collections.unmodifiableCollection(activeProjects.values());
+    }
+
+    // =========================================================================
+    // SHAFT POSITION CHECK  (called every 5 seconds from world tick)
+    // =========================================================================
+
+    /**
+     * Ticks all active projects that belong to the given world.
+     * Called every 100 ticks (5 seconds) from IntelligentMobsMod.
+     */
+    public static void tickAllProjects(net.minecraft.world.World world) {
+        for (ShaftProject project : new ArrayList<>(activeProjects.values())) {
+            if (project.world == world) {
+                project.tickCheck();
+            }
+        }
+    }
+
+    /**
+     * Per-project 5-second check:
+     *  1. Verify each soldier is inside plannedPositions.
+     *     If not: broadcast a debug chat message from that soldier and nudge their
+     *     navigator toward the nearest already-dug shaft block.
+     *  2. Once every soldier is at least 5 blocks below startPos, seal the entrance
+     *     with a horizontal sheet of BlockNavSolidGlass (one-time, at the top row of
+     *     the step-0 columns).
+     */
+    private void tickCheck() {
+        if (!isActive) return;
+
+        // Collect soldiers whose block position is inside plannedPositions
+        List<UUID> soldiersInside = new ArrayList<>();
+        for (UUID soldierUUID : soldierUUIDs) {
+            EntitySoldierBase soldier = findSoldierEntity(soldierUUID);
+            if (soldier != null && plannedPositions.contains(new BlockPos(soldier))) {
+                soldiersInside.add(soldierUUID);
+            }
+        }
+
+        boolean allDeep = !soldierUUIDs.isEmpty();
+
+        for (UUID soldierUUID : soldierUUIDs) {
+            EntitySoldierBase soldier = findSoldierEntity(soldierUUID);
+            if (soldier == null) continue;
+
+            BlockPos soldierPos = new BlockPos(soldier);
+
+            if (!plannedPositions.contains(soldierPos)) {
+                // --- Debug chat ---
+                broadcastSoldierDebugMessage(soldierUUID,
+                    "I'm outside the shaft! Holding mining job and navigating back...");
+
+                if (soldierUUIDs.size() == 1) {
+                    // Only soldier — count down to abandonment (2 checks × 100 ticks = ~10 s)
+                    if (abandonChecksRemaining < 0) {
+                        abandonChecksRemaining = 2;
+                        IntelligentMobsMod.logger.info(
+                            "Shaft: sole soldier outside — abandoning in ~10 s");
+                    } else {
+                        abandonChecksRemaining--;
+                        if (abandonChecksRemaining <= 0) {
+                            cancel("Sole soldier lost outside shaft");
+                            return;
+                        }
+                    }
+                } else {
+                    // Multiple soldiers — hold mining task and redirect toward an inside soldier
+                    SingleBlockTask current = SingleBlockTask.getTaskForSoldier(soldierUUID);
+                    if (current instanceof ShaftDigTask) {
+                        // Replace with GOTO; project queues are untouched so a new
+                        // ShaftDigTask picks up exactly where they left off on return.
+                        SingleBlockTask.removeTask(soldierUUID);
+                    }
+
+                    if (!soldiersInside.isEmpty()) {
+                        // Pick a random soldier inside to navigate toward
+                        UUID targetUUID = soldiersInside.get(
+                            world.rand.nextInt(soldiersInside.size()));
+                        EntitySoldierBase targetSoldier = findSoldierEntity(targetUUID);
+                        if (targetSoldier != null) {
+                            BlockPos dest = new BlockPos(targetSoldier);
+                            SingleBlockTask gotoTask = new SingleBlockTask(
+                                dest, null, null, false, 0, 0, -1, 0,
+                                SingleBlockTask.TASK_TYPE_GOTO);
+                            SingleBlockTask.assignTask(soldierUUID, gotoTask);
+                            IntelligentMobsMod.logger.info("Shaft: redirecting " +
+                                soldier.getName() + " toward inside soldier at " + dest);
+                        }
+                    }
+                }
+            } else {
+                // Soldier is inside — reset abandon countdown and restore dig task if needed
+                abandonChecksRemaining = -1;
+                SingleBlockTask current = SingleBlockTask.getTaskForSoldier(soldierUUID);
+                if (current == null || (!(current instanceof ShaftDigTask)
+                        && current.getTaskType() == SingleBlockTask.TASK_TYPE_GOTO)) {
+                    // They were redirected and have now arrived — hand back their dig task
+                    SingleBlockTask.assignTask(soldierUUID,
+                        new ShaftDigTask(projectId, soldierUUID));
+                }
+            }
+
+            if (soldierPos.getY() > startPos.getY() - 5) {
+                allDeep = false;
+            }
+        }
+
+        if (allDeep && !entranceSealed) {
+            sealEntrance();
+            entranceSealed = true;
+        }
+    }
+
+
+    /**
+     * Places a horizontal sheet of BlockNavSolidGlass across the shaft entrance.
+     * The sheet sits at Y = startPos.getY() + 3 (top row of the step-0 columns),
+     * spanning all n soldier-column positions in the perpendicular direction.
+     * Only air blocks are replaced — solid blocks are left untouched.
+     */
+    private void sealEntrance() {
+        EnumFacing perp = direction.rotateY();
+        int sealY = startPos.getY();  // Bottom row of step-0 columns
+        int n = soldierUUIDs.size();
+        int placed = 0;
+
+        // n blocks wide (perp) × 4 blocks deep (travel direction) = full entrance sheet
+        for (int di = 0; di < 4; di++) {
+            for (int ci = 0; ci < n; ci++) {
+                BlockPos sealPos = new BlockPos(startPos.getX(), sealY, startPos.getZ())
+                    .offset(direction, di)
+                    .offset(perp, ci);
+                IBlockState current = world.getBlockState(sealPos);
+                if (current.getBlock().isAir(current, world, sealPos)) {
+                    world.setBlockState(sealPos, BlockNavSolidGlass.INSTANCE.getDefaultState());
+                    placed++;
+                }
+            }
+        }
+
+        IntelligentMobsMod.logger.info("Shaft entrance sealed: " + placed +
+            " nav-glass blocks at Y=" + sealY);
+        announceToPlayers("Shaft entrance sealed.", TextFormatting.AQUA);
+    }
+
+    /**
+     * Sends a yellow debug message attributed to a specific soldier to all nearby players.
+     * Format: [Shaft Debug] <SoldierName>: <message>
+     */
+    private void broadcastSoldierDebugMessage(UUID soldierUUID, String message) {
+        for (net.minecraft.entity.Entity entity : world.loadedEntityList) {
+            if (!entity.getUniqueID().equals(soldierUUID)) continue;
+            if (!(entity instanceof EntitySoldierBase)) continue;
+
+            String full = TextFormatting.YELLOW + "[Shaft Debug] " +
+                TextFormatting.WHITE + entity.getName() + ": " + message;
+            net.minecraft.util.text.TextComponentString component =
+                new net.minecraft.util.text.TextComponentString(full);
+
+            for (net.minecraft.entity.player.EntityPlayer player : world.playerEntities) {
+                if (player.getDistance(entity) <= 64.0) {
+                    player.sendMessage(component);
+                }
+            }
+            break;
+        }
+    }
+
+    /** Finds a loaded soldier entity by UUID, or null if not loaded. */
+    private EntitySoldierBase findSoldierEntity(UUID uuid) {
+        for (net.minecraft.entity.Entity entity : world.loadedEntityList) {
+            if (entity.getUniqueID().equals(uuid) && entity instanceof EntitySoldierBase) {
+                return (EntitySoldierBase) entity;
+            }
+        }
+        return null;
+    }
+
+    // =========================================================================
+    // Accessor for persistence
+    // =========================================================================
+
+    public static Map<UUID, ShaftProject> getActiveProjects() {
+        return activeProjects;
+    }
+
+    // =========================================================================
+    // NBT Persistence
+    // =========================================================================
+
+    /**
+     * Deserialization-only constructor.
+     * Does NOT call buildAndDistributePlan() or register in activeProjects.
+     * The caller (readFromNBT) populates all collections and registers the project.
+     */
+    private ShaftProject(UUID projectId, World world, Clan clan, BlockPos startPos,
+                         EnumFacing direction, int targetDepth, List<UUID> soldierUUIDs) {
+        this.projectId    = projectId;
+        this.world        = world;
+        this.clan         = clan;
+        this.startPos     = startPos;
+        this.direction    = direction;
+        this.targetDepth  = targetDepth;
+        this.soldierUUIDs = new ArrayList<>(soldierUUIDs);
+        // Pre-create deque entries so populate calls in readFromNBT don't NPE
+        for (UUID uuid : this.soldierUUIDs) {
+            soldierQueues.put(uuid, new ArrayDeque<>());
+            dynamicOres.put(uuid, new ArrayDeque<>());
+        }
+    }
+
+    public NBTTagCompound writeToNBT() {
+        NBTTagCompound tag = new NBTTagCompound();
+
+        tag.setUniqueId("ProjectId", projectId);
+        tag.setString("ClanName", clan != null ? clan.getClanName() : "");
+        tag.setInteger("StartX", startPos.getX());
+        tag.setInteger("StartY", startPos.getY());
+        tag.setInteger("StartZ", startPos.getZ());
+        tag.setString("Direction", direction.getName());
+        tag.setInteger("TargetDepth", targetDepth);
+        tag.setBoolean("IsActive", isActive);
+        tag.setBoolean("EntranceSealed", entranceSealed);
+        tag.setInteger("AbandonChecks", abandonChecksRemaining);
+        tag.setInteger("FirstBreakY", firstBreakY);
+        tag.setInteger("StoneCount", stoneCount);
+        tag.setIntArray("SoldierUUIDs", uuidsToIntArray(soldierUUIDs));
+
+        // soldierQueues
+        NBTTagList queuesTag = new NBTTagList();
+        for (Map.Entry<UUID, Deque<BlockPos>> e : soldierQueues.entrySet()) {
+            NBTTagCompound entry = new NBTTagCompound();
+            entry.setLong("UuidMost",  e.getKey().getMostSignificantBits());
+            entry.setLong("UuidLeast", e.getKey().getLeastSignificantBits());
+            entry.setIntArray("Positions", blockPosCollectionToIntArray(e.getValue()));
+            queuesTag.appendTag(entry);
+        }
+        tag.setTag("SoldierQueues", queuesTag);
+
+        // dynamicOres
+        NBTTagList dynTag = new NBTTagList();
+        for (Map.Entry<UUID, Deque<BlockPos>> e : dynamicOres.entrySet()) {
+            NBTTagCompound entry = new NBTTagCompound();
+            entry.setLong("UuidMost",  e.getKey().getMostSignificantBits());
+            entry.setLong("UuidLeast", e.getKey().getLeastSignificantBits());
+            entry.setIntArray("Positions", blockPosCollectionToIntArray(e.getValue()));
+            dynTag.appendTag(entry);
+        }
+        tag.setTag("DynamicOres", dynTag);
+
+        tag.setIntArray("PlannedPositions",    blockPosCollectionToIntArray(plannedPositions));
+        tag.setIntArray("ColumnBases",         blockPosCollectionToIntArray(columnBases));
+        tag.setIntArray("QueuedOres",          blockPosCollectionToIntArray(queuedOres));
+        tag.setIntArray("FloorFillPositions",  blockPosCollectionToIntArray(floorFillPositions));
+        tag.setIntArray("Waypoints",           blockPosCollectionToIntArray(waypoints));
+
+        // shaftToOres
+        NBTTagList s2oTag = new NBTTagList();
+        for (Map.Entry<BlockPos, List<BlockPos>> e : shaftToOres.entrySet()) {
+            NBTTagCompound entry = new NBTTagCompound();
+            entry.setInteger("KeyX", e.getKey().getX());
+            entry.setInteger("KeyY", e.getKey().getY());
+            entry.setInteger("KeyZ", e.getKey().getZ());
+            entry.setIntArray("Values", blockPosCollectionToIntArray(e.getValue()));
+            s2oTag.appendTag(entry);
+        }
+        tag.setTag("ShaftToOres", s2oTag);
+
+        // oreCount
+        NBTTagList oreTag = new NBTTagList();
+        for (Map.Entry<String, Integer> e : oreCount.entrySet()) {
+            NBTTagCompound entry = new NBTTagCompound();
+            entry.setString("OreType", e.getKey());
+            entry.setInteger("Count",  e.getValue());
+            oreTag.appendTag(entry);
+        }
+        tag.setTag("OreCounts", oreTag);
+
+        return tag;
+    }
+
+    /**
+     * Deserialize a ShaftProject from NBT and register it in activeProjects.
+     * Returns null if the clan is missing or the tag is malformed.
+     */
+    public static ShaftProject readFromNBT(NBTTagCompound tag, World world) {
+        try {
+            UUID projectId = tag.getUniqueId("ProjectId");
+            String clanName = tag.getString("ClanName");
+            Clan clan = ClanManager.get(world).getClan(clanName);
+            if (clan == null) {
+                IntelligentMobsMod.logger.warn("[ShaftProject] Clan '" + clanName + "' not found during load, skipping project");
+                return null;
+            }
+
+            BlockPos startPos = new BlockPos(tag.getInteger("StartX"), tag.getInteger("StartY"), tag.getInteger("StartZ"));
+            EnumFacing direction = EnumFacing.byName(tag.getString("Direction"));
+            if (direction == null) direction = EnumFacing.NORTH;
+            int targetDepth = tag.getInteger("TargetDepth");
+            List<UUID> soldierUUIDs = intArrayToUuids(tag.getIntArray("SoldierUUIDs"));
+
+            ShaftProject p = new ShaftProject(projectId, world, clan, startPos, direction, targetDepth, soldierUUIDs);
+
+            p.isActive               = tag.getBoolean("IsActive");
+            p.entranceSealed         = tag.getBoolean("EntranceSealed");
+            p.abandonChecksRemaining = tag.getInteger("AbandonChecks");
+            p.firstBreakY            = tag.getInteger("FirstBreakY");
+            p.stoneCount             = tag.getInteger("StoneCount");
+
+            // soldierQueues
+            NBTTagList queuesTag = tag.getTagList("SoldierQueues", Constants.NBT.TAG_COMPOUND);
+            for (int i = 0; i < queuesTag.tagCount(); i++) {
+                NBTTagCompound e = queuesTag.getCompoundTagAt(i);
+                UUID uuid = new UUID(e.getLong("UuidMost"), e.getLong("UuidLeast"));
+                Deque<BlockPos> deque = p.soldierQueues.computeIfAbsent(uuid, k -> new ArrayDeque<>());
+                deque.clear();
+                deque.addAll(intArrayToBlockPosList(e.getIntArray("Positions")));
+            }
+
+            // dynamicOres
+            NBTTagList dynTag = tag.getTagList("DynamicOres", Constants.NBT.TAG_COMPOUND);
+            for (int i = 0; i < dynTag.tagCount(); i++) {
+                NBTTagCompound e = dynTag.getCompoundTagAt(i);
+                UUID uuid = new UUID(e.getLong("UuidMost"), e.getLong("UuidLeast"));
+                Deque<BlockPos> deque = p.dynamicOres.computeIfAbsent(uuid, k -> new ArrayDeque<>());
+                deque.clear();
+                deque.addAll(intArrayToBlockPosList(e.getIntArray("Positions")));
+            }
+
+            p.plannedPositions  .addAll(intArrayToBlockPosList(tag.getIntArray("PlannedPositions")));
+            p.columnBases       .addAll(intArrayToBlockPosList(tag.getIntArray("ColumnBases")));
+            p.queuedOres        .addAll(intArrayToBlockPosList(tag.getIntArray("QueuedOres")));
+            p.floorFillPositions.addAll(intArrayToBlockPosList(tag.getIntArray("FloorFillPositions")));
+            p.waypoints         .addAll(intArrayToBlockPosList(tag.getIntArray("Waypoints")));
+
+            // shaftToOres
+            NBTTagList s2oTag = tag.getTagList("ShaftToOres", Constants.NBT.TAG_COMPOUND);
+            for (int i = 0; i < s2oTag.tagCount(); i++) {
+                NBTTagCompound e = s2oTag.getCompoundTagAt(i);
+                BlockPos key = new BlockPos(e.getInteger("KeyX"), e.getInteger("KeyY"), e.getInteger("KeyZ"));
+                p.shaftToOres.put(key, intArrayToBlockPosList(e.getIntArray("Values")));
+            }
+
+            // oreCount
+            NBTTagList oreTag = tag.getTagList("OreCounts", Constants.NBT.TAG_COMPOUND);
+            for (int i = 0; i < oreTag.tagCount(); i++) {
+                NBTTagCompound e = oreTag.getCompoundTagAt(i);
+                p.oreCount.put(e.getString("OreType"), e.getInteger("Count"));
+            }
+
+            activeProjects.put(projectId, p);
+            return p;
+
+        } catch (Exception e) {
+            IntelligentMobsMod.logger.error("[ShaftProject] Failed to load project: " + e.getMessage());
+            return null;
+        }
+    }
+
+    // ---- helpers ----
+
+    private static int[] blockPosCollectionToIntArray(Collection<BlockPos> col) {
+        int[] arr = new int[col.size() * 3];
+        int i = 0;
+        for (BlockPos p : col) { arr[i++] = p.getX(); arr[i++] = p.getY(); arr[i++] = p.getZ(); }
+        return arr;
+    }
+
+    private static List<BlockPos> intArrayToBlockPosList(int[] arr) {
+        List<BlockPos> list = new ArrayList<>(arr.length / 3);
+        for (int i = 0; i + 2 < arr.length; i += 3)
+            list.add(new BlockPos(arr[i], arr[i + 1], arr[i + 2]));
+        return list;
+    }
+
+    private static int[] uuidsToIntArray(List<UUID> uuids) {
+        int[] arr = new int[uuids.size() * 4];
+        for (int i = 0; i < uuids.size(); i++) {
+            UUID u = uuids.get(i);
+            arr[i*4]   = (int)(u.getMostSignificantBits()  >> 32);
+            arr[i*4+1] = (int) u.getMostSignificantBits();
+            arr[i*4+2] = (int)(u.getLeastSignificantBits() >> 32);
+            arr[i*4+3] = (int) u.getLeastSignificantBits();
+        }
+        return arr;
+    }
+
+    private static List<UUID> intArrayToUuids(int[] arr) {
+        List<UUID> list = new ArrayList<>(arr.length / 4);
+        for (int i = 0; i + 3 < arr.length; i += 4) {
+            long most  = ((long) arr[i]   << 32) | (arr[i+1] & 0xFFFFFFFFL);
+            long least = ((long) arr[i+2] << 32) | (arr[i+3] & 0xFFFFFFFFL);
+            list.add(new UUID(most, least));
+        }
+        return list;
     }
 }

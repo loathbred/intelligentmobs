@@ -41,11 +41,6 @@ public class BlockNavSolid extends Block {
     // Pathfinding — this is the whole point of the block
     // -------------------------------------------------------------------------
 
-    /**
-     * Return BLOCKED so every mob pathfinder treats this position as impassable.
-     * Note: Forge 14.23.5.2768 does not support an entity-aware overload, so this
-     * affects all mobs equally — place accordingly.
-     */
     @Override
     public PathNodeType getAiPathNodeType(IBlockState state, IBlockAccess world, BlockPos pos) {
         return PathNodeType.BLOCKED;

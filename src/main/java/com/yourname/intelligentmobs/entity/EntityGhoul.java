@@ -1,6 +1,7 @@
 package com.yourname.intelligentmobs.entity;
 
 import com.yourname.intelligentmobs.IntelligentMobsMod;
+import com.yourname.intelligentmobs.ai.EntityAIGhoulBlockBreaking;
 import com.yourname.intelligentmobs.clan.Clan;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityCreature;
@@ -41,6 +42,7 @@ public class EntityGhoul extends EntityMob {
     @Override
     protected void initEntityAI() {
         this.tasks.addTask(0, new EntityAISwimming(this));
+        this.tasks.addTask(1, new EntityAIGhoulBlockBreaking(this));
         this.tasks.addTask(2, new EntityAIAttackMelee(this, 1.0D, false));
         this.tasks.addTask(5, new EntityAIMoveTowardsRestriction(this, 1.0D));
         this.tasks.addTask(7, new EntityAIWander(this, 1.0D));

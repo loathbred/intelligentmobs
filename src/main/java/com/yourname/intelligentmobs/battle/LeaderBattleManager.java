@@ -109,14 +109,6 @@ public class LeaderBattleManager {
     /** Locked consolidation meeting point; null until consolidate is ordered. */
     private BlockPos consolidateTarget = null;
 
-    // Breakthrough state — active while a single consolidated squad punches through a weak horde.
-    // Planning is suspended during breakthrough; we only re-enable when the horde is gone
-    // or the squad's dot-product to the horde center flips (they've crossed to the other side).
-    private boolean  breakthroughActive      = false;
-    private BlockPos breakthroughHordeCenter = null; // horde center at charge time
-    private BlockPos breakthroughSquadOrigin = null; // squad position at charge time
-    private UUID     breakthroughCaptainUUID = null; // null = leader squad
-
     private int scanCooldown = 0;
 
     // =========================================================================
@@ -370,10 +362,6 @@ public class LeaderBattleManager {
         battleActive           = false;
         lastOrder              = "";
         consolidateTarget      = null;
-        breakthroughActive     = false;
-        breakthroughHordeCenter = null;
-        breakthroughSquadOrigin = null;
-        breakthroughCaptainUUID = null;
     }
 
     // =========================================================================
@@ -454,12 +442,6 @@ public class LeaderBattleManager {
     // =========================================================================
 
     private void decideBattle(World world) {
-        // Suspend planning while a breakthrough is in progress
-        if (breakthroughActive) {
-            if (!checkBreakthrough(world)) return; // still breaking through
-            // Breakthrough ended — fall through to re-evaluate
-        }
-
         int numHordes = hordes.size();
         int numSquads = squads.size();
         int clanPower = squads.stream().mapToInt(s -> s.power).sum();
@@ -521,14 +503,13 @@ public class LeaderBattleManager {
                         orderConsolidate(world);
                     }
                 } else {
-                    // Already one squad — charge the weakest horde and suspend planning
+                    // Already one squad — engage the weakest horde
                     HordeInfo weakest = hordes.stream()
                         .min(Comparator.comparingInt(h -> h.risk))
                         .orElse(hordes.get(0));
-                    if (!"charge_weakest".equals(lastOrder)) {
-                        lastOrder = "charge_weakest";
-                        announce(world, "Charge the weakest flank! Break through!", TextFormatting.RED);
-                        startBreakthrough(weakest, world);
+                    if (!"engage_weakest".equals(lastOrder)) {
+                        lastOrder = "engage_weakest";
+                        announce(world, "Engage the nearest threat!", TextFormatting.RED);
                     }
                     orderSquadAttack(leaderSquad, weakest, world);
                 }
@@ -787,74 +768,6 @@ public class LeaderBattleManager {
             EntitySoldierBase soldier = findSoldier(soldierUUID, world);
             if (soldier != null) soldier.setHordeMode(true);
         }
-    }
-
-    // =========================================================================
-    // Breakthrough logic
-    // =========================================================================
-
-    private void startBreakthrough(HordeInfo horde, World world) {
-        breakthroughActive      = true;
-        breakthroughHordeCenter = horde.center;
-        breakthroughCaptainUUID = leaderSquad.captainUUID; // null = leader is the squad
-
-        // Record squad's current position as the origin for the dot-product test
-        Entity squadEntity = (breakthroughCaptainUUID == null)
-            ? leader : findSoldier(breakthroughCaptainUUID, world);
-        if (squadEntity != null) {
-            breakthroughSquadOrigin = new BlockPos(squadEntity.posX, squadEntity.posY, squadEntity.posZ);
-        } else {
-            breakthroughSquadOrigin = leader.getPosition();
-        }
-    }
-
-    /**
-     * Returns true when the breakthrough is over (horde dead or squad passed through).
-     * Clears breakthrough state when done.
-     *
-     * Completion criteria (checked cheaply each SCAN_INTERVAL):
-     *   1. Target horde no longer appears in the latest scan (killed).
-     *   2. The squad's dot-product to the horde center has flipped sign — the horde is
-     *      now behind them, meaning they crossed to the other side.
-     */
-    private boolean checkBreakthrough(World world) {
-        // --- Criterion 1: horde gone ---
-        boolean hordeStillExists = false;
-        for (HordeInfo h : hordes) {
-            double dx = h.center.getX() - breakthroughHordeCenter.getX();
-            double dz = h.center.getZ() - breakthroughHordeCenter.getZ();
-            if (dx * dx + dz * dz <= CONSOLIDATE_RANGE * CONSOLIDATE_RANGE) {
-                hordeStillExists = true;
-                break;
-            }
-        }
-        if (!hordeStillExists) {
-            announce(world, "Horde broken! Regroup and assess!", TextFormatting.GREEN);
-            breakthroughActive = false;
-            lastOrder = "";
-            return true;
-        }
-
-        // --- Criterion 2: squad passed through (dot-product sign flip) ---
-        Entity squadEntity = (breakthroughCaptainUUID == null)
-            ? leader : findSoldier(breakthroughCaptainUUID, world);
-        if (squadEntity != null && breakthroughSquadOrigin != null) {
-            // initialDir = horde - origin  (points from start toward horde)
-            double iDx = breakthroughHordeCenter.getX() - breakthroughSquadOrigin.getX();
-            double iDz = breakthroughHordeCenter.getZ() - breakthroughSquadOrigin.getZ();
-            // currentDir = horde - squadNow  (points from current pos toward horde)
-            double cDx = breakthroughHordeCenter.getX() - squadEntity.posX;
-            double cDz = breakthroughHordeCenter.getZ() - squadEntity.posZ;
-            // Negative dot product means squad is now on the far side
-            if (iDx * cDx + iDz * cDz < 0) {
-                announce(world, "We broke through! Secure the flank!", TextFormatting.YELLOW);
-                breakthroughActive = false;
-                lastOrder = "";
-                return true;
-            }
-        }
-
-        return false; // still breaking through
     }
 
     // =========================================================================
